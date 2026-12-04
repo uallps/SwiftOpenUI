@@ -4779,3 +4779,621 @@ private func findFlatButton(in parent: HWND, titled title: String) -> HWND? {
     }
     return nil
 }
+
+// MARK: - Regression tests for deferred stateful children, ScrollView sizing, and DragGesture
+
+@Observable
+private final class RegressionObservableModel {
+    var items: [String] = ["Initial"]
+}
+
+private struct RegressionChildWithObservableView: View {
+    let model: RegressionObservableModel
+    @State var isEditing = false
+    let onParentStateCheck: (() -> Void)? = nil
+
+    var body: some View {
+        VStack(spacing: 4) {
+            Text("Count: \(model.items.count)")
+            Text(isEditing ? "Editing" : "Idle")
+        }
+    }
+}
+
+private struct RegressionParentWithStateView: View {
+    @State var parentSelection: String = "root"
+    let model: RegressionObservableModel
+
+    var body: some View {
+        VStack(spacing: 4) {
+            Text("Parent: \(parentSelection)")
+            RegressionChildWithObservableView(model: model)
+        }
+    }
+}
+
+private struct RegressionScrollChildView: View {
+    let model: RegressionObservableModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Color.blue.frame(width: 200, height: 400)
+            Text("Items: \(model.items.count)")
+        }
+    }
+}
+
+private struct RegressionParentWithScrollView: View {
+    @State var active = true
+    let model: RegressionObservableModel
+
+    var body: some View {
+        ScrollView {
+            RegressionScrollChildView(model: model)
+        }
+    }
+}
+
+private struct RegressionDragCanvasView: View {
+    @State var dragCount = 0
+
+    var body: some View {
+        Canvas(width: 120, height: 120) { _, _, _ in }
+            .onDrag(
+                minimumDistance: 0,
+                onChanged: { _ in dragCount += 1 },
+                onEnded: { _ in dragCount += 1 }
+            )
+    }
+}
+
+extension Win32RenderTests {
+    func testStatefulChildObservableMutationDoesNotRebuildParent() {
+        let ctx = testContext()
+        let model = RegressionObservableModel()
+        let root = winRenderView(RegressionParentWithStateView(model: model), in: ctx)
+        XCTAssertNotNil(root)
+
+        let childHost = findFirstViewHost(in: root!, excluding: root!)
+        XCTAssertNotNil(childHost, "Expected nested Win32ViewHost for child view")
+        let initialChildID = childHost.map { ObjectIdentifier($0) }
+
+        model.items.append("Second")
+        pumpWindowMessages(for: testWindow, timeoutMs: 30)
+
+        let childHostAfter = findFirstViewHost(in: root!, excluding: root!)
+        XCTAssertEqual(childHostAfter.map { ObjectIdentifier($0) }, initialChildID,
+                       "Mutating child's @Observable must not rebuild the parent host and replace the child host")
+    }
+
+    func testDeferredStatefulChildInsideScrollViewPreservesContentHeight() {
+        let ctx = testContext()
+        let model = RegressionObservableModel()
+        let root = winRenderView(RegressionParentWithScrollView(model: model), in: ctx)
+        XCTAssertNotNil(root)
+
+        let scrollHwnd = findWindowByClass(in: root!, className: "SwiftUIScrollView")
+        XCTAssertNotNil(scrollHwnd, "Expected SwiftUIScrollView HWND")
+
+        if let scrollHwnd {
+            var si = SCROLLINFO()
+            si.cbSize = UINT(MemoryLayout<SCROLLINFO>.size)
+            si.fMask = UINT(SIF_RANGE)
+            GetScrollInfo(scrollHwnd, INT(SB_VERT), &si)
+            XCTAssertGreaterThan(si.nMax, 200, "ScrollView contentHeight should reflect the deferred child's 400pt height, not 0")
+        }
+    }
+
+    func testDragGestureDefersRebuildDuringDrag() {
+        let ctx = testContext()
+        let root = winRenderView(RegressionDragCanvasView(), in: ctx)
+        XCTAssertNotNil(root)
+
+        let canvasHwnd = findWindowByClass(in: root!, className: "SwiftUID2DSurface")
+        XCTAssertNotNil(canvasHwnd, "Expected Canvas HWND")
+        guard let canvasHwnd else { return }
+
+        let lParam = LPARAM((20 & 0xFFFF) | ((20 & 0xFFFF) << 16))
+        _ = SendMessageW(canvasHwnd, UINT(WM_LBUTTONDOWN), WPARAM(MK_LBUTTON), lParam)
+        _ = SendMessageW(canvasHwnd, UINT(WM_MOUSEMOVE), WPARAM(MK_LBUTTON), LPARAM((35 & 0xFFFF) | ((35 & 0xFFFF) << 16)))
+        pumpWindowMessages(for: testWindow, timeoutMs: 30)
+
+        XCTAssertTrue(IsWindow(canvasHwnd), "Canvas HWND must survive during drag even when onChanged mutates @State")
+
+        _ = SendMessageW(canvasHwnd, UINT(WM_LBUTTONUP), 0, LPARAM((35 & 0xFFFF) | ((35 & 0xFFFF) << 16)))
+        pumpWindowMessages(for: testWindow, timeoutMs: 30)
+    }
+
+    func testRotatedStyledFramedTextCreatesD2DSurfaceWithSwappedDimensions() {
+        let ctx = testContext()
+        let view = Text("Clean Code")
+            .font(.caption)
+            .foregroundColor(.white)
+            .strikethrough(true)
+            .multilineTextAlignment(.center)
+            .lineLimit(2)
+            .frame(width: 90, height: 28)
+            .rotationEffect(.degrees(-90))
+
+        let hwnd = winRenderView(view, in: ctx)
+        XCTAssertNotNil(hwnd)
+        guard let hwnd else { return }
+
+        XCTAssertEqual(className(of: hwnd), "SwiftUID2DSurface")
+        var rect = RECT()
+        GetWindowRect(hwnd, &rect)
+        let w = rect.right - rect.left
+        let h = rect.bottom - rect.top
+        XCTAssertGreaterThan(h, w * 2, "90-degree rotated 90x28 text should have height > width * 2")
+
+        _ = SendMessageW(hwnd, UINT(WM_PAINT), 0, 0)
+    }
+
+    func testD2DSurfaceInheritsBackgroundColor() {
+        let ctx = testContext()
+        let view = Text("Title")
+            .foregroundColor(.white)
+            .frame(width: 80, height: 24)
+            .rotationEffect(.degrees(-90))
+            .background(Color(red: 0.22, green: 0.45, blue: 0.92))
+
+        let root = winRenderView(view, in: ctx)
+        XCTAssertNotNil(root)
+        guard let root else { return }
+
+        let surface = findWindowByClass(in: root, className: "SwiftUID2DSurface")
+        XCTAssertNotNil(surface, "Expected SwiftUID2DSurface child inside background container")
+        guard let surface else { return }
+
+        let bg = inheritedBackgroundColor(for: surface)
+        XCTAssertEqual(bg.r, 0.22, accuracy: 0.03)
+        XCTAssertEqual(bg.g, 0.45, accuracy: 0.03)
+        XCTAssertEqual(bg.b, 0.92, accuracy: 0.03)
+    }
+
+    func testCustomWindowClassesHaveArrowCursor() {
+        let ctx = testContext()
+        let vstack = winRenderView(VStack { Text("Hi").rotationEffect(.degrees(-90)) }, in: ctx)
+        let scroll = winRenderView(ScrollView { Text("S") }, in: ctx)
+        XCTAssertNotNil(vstack)
+        XCTAssertNotNil(scroll)
+
+        let expectedArrow = LoadCursorW(nil, win32_IDC_ARROW())
+        XCTAssertNotNil(expectedArrow)
+
+        if let vstack {
+            let stackCursor = GetClassLongPtrW(vstack, GCLP_HCURSOR)
+            XCTAssertEqual(stackCursor, ULONG_PTR(UInt(bitPattern: expectedArrow)))
+
+            if let d2d = findWindowByClass(in: vstack, className: "SwiftUID2DSurface") {
+                let d2dCursor = GetClassLongPtrW(d2d, GCLP_HCURSOR)
+                XCTAssertEqual(d2dCursor, ULONG_PTR(UInt(bitPattern: expectedArrow)))
+            } else {
+                XCTFail("Expected SwiftUID2DSurface child")
+            }
+        }
+
+        if let scroll {
+            let scrollCursor = GetClassLongPtrW(scroll, GCLP_HCURSOR)
+            XCTAssertEqual(scrollCursor, ULONG_PTR(UInt(bitPattern: expectedArrow)))
+        }
+    }
+
+    func testDoubleTapGestureFiresOnSecondClick() {
+        let ctx = testContext()
+        var fired = 0
+        let view = VStack {
+            Text("Libro")
+                .frame(width: 80, height: 24)
+                .rotationEffect(.degrees(-90))
+        }.onTapGesture(count: 2) {
+            fired += 1
+        }
+
+        let root = winRenderView(view, in: ctx)
+        XCTAssertNotNil(root)
+        guard let root, let surface = findWindowByClass(in: root, className: "SwiftUID2DSurface") else {
+            XCTFail("Expected SwiftUID2DSurface child")
+            return
+        }
+
+        _ = SendMessageW(surface, UINT(WM_LBUTTONDOWN), WPARAM(MK_LBUTTON), 0)
+        _ = SendMessageW(surface, UINT(WM_LBUTTONUP), 0, 0)
+        XCTAssertEqual(fired, 0, "Single click must not trigger double-tap gesture")
+
+        _ = SendMessageW(surface, UINT(WM_LBUTTONDOWN), WPARAM(MK_LBUTTON), 0)
+        _ = SendMessageW(surface, UINT(WM_LBUTTONUP), 0, 0)
+        XCTAssertEqual(fired, 1, "Second click within double-click window should trigger action")
+    }
+
+    func testContainerDoubleTapSkipsChildButton() {
+        let ctx = testContext()
+        var buttonClicks = 0
+        var containerDoubleTaps = 0
+        let view = VStack {
+            Button("✓") {
+                buttonClicks += 1
+            }
+            .buttonStyle(.plain)
+            Text("Libro")
+        }.onTapGesture(count: 2) {
+            containerDoubleTaps += 1
+        }
+
+        let root = winRenderView(view, in: ctx)
+        XCTAssertNotNil(root)
+        guard let root, let btn = findFlatButton(in: root, titled: "✓") else {
+            XCTFail("Expected child FlatButton")
+            return
+        }
+
+        let clickPos = LPARAM((2 & 0xFFFF) | ((2 & 0xFFFF) << 16))
+        _ = SendMessageW(btn, UINT(WM_LBUTTONDOWN), WPARAM(MK_LBUTTON), clickPos)
+        _ = SendMessageW(btn, UINT(WM_LBUTTONUP), 0, clickPos)
+        _ = SendMessageW(btn, UINT(WM_LBUTTONDOWN), WPARAM(MK_LBUTTON), clickPos)
+        _ = SendMessageW(btn, UINT(WM_LBUTTONUP), 0, clickPos)
+
+        XCTAssertEqual(buttonClicks, 2, "Child button should still receive both clicks")
+        XCTAssertEqual(containerDoubleTaps, 0, "Double-clicking a child button must not trigger container double-tap")
+    }
+
+    func testD2DTruncationModeHeadMiddleTail() {
+        let fmt = D2DRenderer.shared.textFormat(fontSize: 14)
+        XCTAssertNotNil(fmt)
+        guard let fmt else { return }
+
+        let longText = "The Pragmatic Programmer: Your Journey to Mastery"
+
+        let headTruncated = d2dTruncatedText(longText, mode: .head, format: fmt, maxWidth: 90, maxHeight: 24, maxLines: 1)
+        XCTAssertTrue(headTruncated.hasPrefix("\u{2026}"), "Head truncation must start with ellipsis")
+        XCTAssertLessThan(headTruncated.count, longText.count)
+        let headSuffix = String(headTruncated.dropFirst())
+        XCTAssertTrue(longText.hasSuffix(headSuffix), "Head truncation should preserve trailing suffix")
+
+        let middleTruncated = d2dTruncatedText(longText, mode: .middle, format: fmt, maxWidth: 90, maxHeight: 24, maxLines: 1)
+        XCTAssertTrue(middleTruncated.contains("\u{2026}"), "Middle truncation must contain ellipsis")
+        XCTAssertLessThan(middleTruncated.count, longText.count)
+        if let idx = middleTruncated.firstIndex(of: "\u{2026}") {
+            let prefix = String(middleTruncated[..<idx])
+            let suffix = String(middleTruncated[middleTruncated.index(after: idx)...])
+            XCTAssertTrue(longText.hasPrefix(prefix), "Middle truncation should preserve leading prefix")
+            XCTAssertTrue(longText.hasSuffix(suffix), "Middle truncation should preserve trailing suffix")
+        }
+
+        let multiline = "First line of text\nSecond line of text\nThird line of text\nFourth line of text"
+        let tailTruncated = d2dTruncatedText(multiline, mode: .tail, format: fmt, maxWidth: 80, maxHeight: 40, maxLines: 2)
+        XCTAssertTrue(tailTruncated.hasSuffix("\u{2026}"), "Multi-line tail truncation should end with ellipsis")
+        XCTAssertLessThan(tailTruncated.count, multiline.count)
+
+        for mode in [TruncationMode.head, .middle, .tail] {
+            let untouched = d2dTruncatedText(longText, mode: mode, format: fmt, maxWidth: 500, maxHeight: 40, maxLines: 1)
+            XCTAssertEqual(untouched, longText, "Text that fits should not be truncated")
+        }
+
+        let ctx = testContext()
+        let view = Text("Long book title")
+            .truncationMode(.middle)
+            .frame(width: 60, height: 22)
+            .rotationEffect(.degrees(-90))
+        let hwnd = winRenderView(view, in: ctx)
+        XCTAssertNotNil(hwnd)
+        if let hwnd {
+            _ = SendMessageW(hwnd, UINT(WM_PAINT), 0, 0)
+        }
+    }
+
+    func testD2DLineLimitMeasurementAndClamping() {
+        let longText = Text("This is a relatively long text string that will wrap across several lines inside a narrow frame")
+
+        let h1 = d2dMeasure(longText.lineLimit(1).frame(width: 70), dpiScale: 1.0).height
+        let h2 = d2dMeasure(longText.lineLimit(2).frame(width: 70), dpiScale: 1.0).height
+        let hUnlim = d2dMeasure(longText.lineLimit(nil).frame(width: 70), dpiScale: 1.0).height
+
+        XCTAssertLessThan(h1, h2, "lineLimit(1) height should be smaller than lineLimit(2) inside a narrow frame")
+        XCTAssertLessThan(h2, hUnlim, "lineLimit(2) height should be smaller than unlimited height inside a narrow frame")
+
+        let explicitLines = Text("L1\nL2\nL3\nL4")
+        let explicitLimited = d2dMeasure(explicitLines.lineLimit(2), dpiScale: 1.0).height
+        let explicitUnlimited = d2dMeasure(explicitLines.lineLimit(nil), dpiScale: 1.0).height
+        XCTAssertLessThan(explicitLimited, explicitUnlimited, "Explicit newline text with lineLimit(2) must be shorter than unlimited")
+
+        let ctx = testContext()
+        let clampedView = longText
+            .lineLimit(2)
+            .frame(width: 70, height: 14)
+            .rotationEffect(.degrees(-90))
+        let hwnd = winRenderView(clampedView, in: ctx)
+        XCTAssertNotNil(hwnd)
+        if let hwnd {
+            _ = SendMessageW(hwnd, UINT(WM_PAINT), 0, 0)
+        }
+    }
+
+    func testD2DFontWeightAndFamilyCacheDistinct() {
+        let segoe = D2DRenderer.shared.textFormat(fontFamily: "Segoe UI", fontSize: 15, weight: 400)
+        let consolas = D2DRenderer.shared.textFormat(fontFamily: "Consolas", fontSize: 15, weight: 400)
+        XCTAssertNotNil(segoe)
+        XCTAssertNotNil(consolas)
+        XCTAssertNotEqual(segoe, consolas, "Different font families must produce distinct cached DWriteTextFormat handles")
+
+        let w400 = D2DRenderer.shared.textFormat(fontFamily: "Segoe UI", fontSize: 15, weight: 400)
+        let w600 = D2DRenderer.shared.textFormat(fontFamily: "Segoe UI", fontSize: 15, weight: 600)
+        let w700 = D2DRenderer.shared.textFormat(fontFamily: "Segoe UI", fontSize: 15, weight: 700)
+        let w900 = D2DRenderer.shared.textFormat(fontFamily: "Segoe UI", fontSize: 15, weight: 900)
+        XCTAssertEqual(segoe, w400, "Repeated lookup with identical parameters should return cached handle")
+        XCTAssertEqual(Set([w400, w600, w700, w900].compactMap { $0 }).count, 4,
+                       "Weights 400, 600, 700, 900 must produce distinct DWriteTextFormat handles")
+
+        let ctx = testContext()
+        let view = Text("Mono")
+            .font(.system(size: 13, weight: .semibold, design: .monospaced))
+            .rotationEffect(.degrees(-90))
+        let hwnd = winRenderView(view, in: ctx)
+        XCTAssertNotNil(hwnd)
+        if let hwnd {
+            _ = SendMessageW(hwnd, UINT(WM_PAINT), 0, 0)
+        }
+    }
+
+    func testWin32HybridRunLoopFiresFoundationTimersAndWakesOnMessage() {
+        ensureTestWindow()
+        var fireCount = 0
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { _ in
+            fireCount += 1
+        }
+        defer { timer.invalidate() }
+
+        let deadline = Date(timeIntervalSinceNow: 1.5)
+        var msg = MSG()
+        while fireCount < 3 && Date() < deadline {
+            while PeekMessageW(&msg, nil, 0, 0, UINT(PM_REMOVE)) {
+                TranslateMessage(&msg)
+                DispatchMessageW(&msg)
+            }
+            win32PumpFoundationRunLoopOnce()
+            if PeekMessageW(&msg, nil, 0, 0, UINT(PM_NOREMOVE)) {
+                continue
+            }
+            let waitMs = max(1, win32ComputeRunLoopWaitMs())
+            _ = win32_MsgWaitForInput(waitMs)
+        }
+
+        XCTAssertGreaterThanOrEqual(fireCount, 3, "Hybrid Win32 + Foundation RunLoop must fire scheduled Timers")
+
+        _ = PostMessageW(testWindow, UINT(WM_NULL), 0, 0)
+        let start = Date()
+        _ = win32_MsgWaitForInput(500)
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertLessThan(elapsed, 0.15, "win32_MsgWaitForInput must wake immediately when a Win32 message is posted")
+
+        while PeekMessageW(&msg, testWindow, UINT(WM_NULL), UINT(WM_NULL), UINT(PM_REMOVE)) {
+        }
+    }
+
+    func testCanvasDrawingContextTranslateRotateAndDrawText() {
+        let ctx = testContext()
+        var painted = false
+        var transformed: (Float, Float, Float, Float, Float, Float)?
+        var restored: (Float, Float, Float, Float, Float, Float)?
+        var expectedDpi: Float = 1.0
+
+        let view = Canvas(width: 120, height: 180) { context, _, _ in
+            let d2dCtx = Unmanaged<D2DCanvasContext>.fromOpaque(
+                UnsafeMutableRawPointer(context.cr)
+            ).takeUnretainedValue()
+            expectedDpi = d2dCtx.m11
+
+            context.save()
+            context.translate(x: 60, y: 90)
+            context.rotate(-.pi / 2.0)
+            transformed = (d2dCtx.m11, d2dCtx.m12, d2dCtx.m21, d2dCtx.m22, d2dCtx.dx, d2dCtx.dy)
+
+            context.setColor(r: 1, g: 1, b: 1, a: 1)
+            context.drawText(
+                "Clean Code",
+                x: -60, y: -12, width: 120, height: 24,
+                fontSize: 12, alignment: .center, lineLimit: 2, strikethrough: true
+            )
+
+            context.restore()
+            restored = (d2dCtx.m11, d2dCtx.m12, d2dCtx.m21, d2dCtx.m22, d2dCtx.dx, d2dCtx.dy)
+            painted = true
+        }
+
+        let hwnd = winRenderView(view, in: ctx)
+        XCTAssertNotNil(hwnd)
+        guard let hwnd else { return }
+
+        _ = SendMessageW(hwnd, UINT(WM_PAINT), 0, 0)
+        XCTAssertTrue(painted, "Canvas draw closure should execute on WM_PAINT")
+
+        if let t = transformed {
+            XCTAssertEqual(t.0, 0, accuracy: 0.01)
+            XCTAssertEqual(t.1, -expectedDpi, accuracy: 0.01)
+            XCTAssertEqual(t.2, expectedDpi, accuracy: 0.01)
+            XCTAssertEqual(t.3, 0, accuracy: 0.01)
+            XCTAssertEqual(t.4, 60 * expectedDpi, accuracy: 0.05)
+            XCTAssertEqual(t.5, 90 * expectedDpi, accuracy: 0.05)
+        } else {
+            XCTFail("Expected transformed matrix")
+        }
+
+        if let r = restored {
+            XCTAssertEqual(r.0, expectedDpi, accuracy: 0.001)
+            XCTAssertEqual(r.1, 0, accuracy: 0.001)
+            XCTAssertEqual(r.2, 0, accuracy: 0.001)
+            XCTAssertEqual(r.3, expectedDpi, accuracy: 0.001)
+            XCTAssertEqual(r.4, 0, accuracy: 0.001)
+            XCTAssertEqual(r.5, 0, accuracy: 0.001)
+        } else {
+            XCTFail("Expected restored matrix")
+        }
+    }
+
+    func testNestedChildStateSurvivesParentRebuild() throws {
+        let ctx = testContext()
+        SetWindowSubclass(testWindow, conditionalRebuildDispatchProc, 91, 0)
+        defer { RemoveWindowSubclass(testWindow, conditionalRebuildDispatchProc, 91) }
+
+        let model = ChildCacheRegressionModel()
+        model.selectedTitle = "Initial"
+        let root = winRenderView(ChildCacheConditionalParentView(model: model), in: ctx)
+        let rootHwnd = try XCTUnwrap(root)
+
+        let parentHost = try XCTUnwrap(viewHost(for: rootHwnd))
+        let storageBefore = try XCTUnwrap(
+            parentHost.childStateCache["0:ChildCacheEditorView"]?.first as? StateStorage<String>
+        )
+        XCTAssertEqual(storageBefore.value, "Initial")
+
+        storageBefore.setValue("Edited")
+        model.tick += 1
+        pumpWindowMessages(for: testWindow, timeoutMs: 30)
+
+        let storageAfter = try XCTUnwrap(
+            parentHost.childStateCache["0:ChildCacheEditorView"]?.first as? StateStorage<String>
+        )
+        XCTAssertTrue(storageAfter !== storageBefore, "Expected parent rebuild to construct new child storage")
+        XCTAssertEqual(storageAfter.value, "Edited",
+                       "Mounted stateful child should keep its @State across parent rebuilds")
+    }
+
+    func testConditionalChildStateResetsWhenBranchUnmountsAndRemounts() throws {
+        let ctx = testContext()
+        SetWindowSubclass(testWindow, conditionalRebuildDispatchProc, 91, 0)
+        defer { RemoveWindowSubclass(testWindow, conditionalRebuildDispatchProc, 91) }
+
+        let model = ChildCacheRegressionModel()
+        model.selectedTitle = "Book 1"
+        let root = winRenderView(ChildCacheConditionalParentView(model: model), in: ctx)
+        let rootHwnd = try XCTUnwrap(root)
+
+        let parentHost = try XCTUnwrap(viewHost(for: rootHwnd))
+        let storage1 = try XCTUnwrap(
+            parentHost.childStateCache["0:ChildCacheEditorView"]?.first as? StateStorage<String>
+        )
+        XCTAssertEqual(storage1.value, "Book 1")
+        storage1.setValue("Edited Book 1")
+
+        // Unmount the conditional branch (simulates pressing Save / Back).
+        model.selectedTitle = nil
+        pumpWindowMessages(for: testWindow, timeoutMs: 30)
+        XCTAssertTrue(parentHost.childStateCache.isEmpty,
+                      "Unmounted conditional branch state must be pruned from childStateCache")
+
+        // Remount the conditional branch with a second item.
+        model.selectedTitle = "Book 2"
+        pumpWindowMessages(for: testWindow, timeoutMs: 30)
+
+        let storage2 = try XCTUnwrap(
+            parentHost.childStateCache["0:ChildCacheEditorView"]?.first as? StateStorage<String>
+        )
+        XCTAssertEqual(storage2.value, "Book 2",
+                       "Remounted conditional view must initialize with Book 2 instead of stale Book 1 state")
+    }
+
+    func testSheetStatefulContentDoesNotPolluteParentChildStateCache() throws {
+        let ctx = testContext()
+        SetWindowSubclass(testWindow, conditionalRebuildDispatchProc, 91, 0)
+        defer { RemoveWindowSubclass(testWindow, conditionalRebuildDispatchProc, 91) }
+
+        let model = ChildCacheRegressionModel()
+        model.showSheet = true
+        let root = winRenderView(ChildCacheSheetParentView(model: model), in: ctx)
+        let rootHwnd = try XCTUnwrap(root)
+
+        let parentHost = try XCTUnwrap(viewHost(for: rootHwnd))
+        XCTAssertTrue(parentHost.childStateCache.isEmpty,
+                      "Sheet content must not be cached in the presenting host's childStateCache")
+
+        // Dismiss sheet cleanly so testWindow doesn't hold an open modal.
+        model.showSheet = false
+        pumpWindowMessages(for: testWindow, timeoutMs: 30)
+    }
+}
+
+@Observable
+private final class ChildCacheRegressionModel {
+    var selectedTitle: String? = nil
+    var tick: Int = 0
+    var showSheet: Bool = false
+}
+
+private struct ChildCacheEditorView: View {
+    @State private var text: String
+
+    init(initialText: String) {
+        _text = State(wrappedValue: initialText)
+    }
+
+    var body: some View {
+        Text(text)
+    }
+}
+
+private struct ChildCacheConditionalParentView: View {
+    let model: ChildCacheRegressionModel
+
+    var body: some View {
+        let _ = model.tick
+        if let title = model.selectedTitle {
+            ChildCacheEditorView(initialText: title)
+        } else {
+            Text("Shelf")
+        }
+    }
+}
+
+private struct ChildCacheSheetParentView: View {
+    let model: ChildCacheRegressionModel
+
+    var body: some View {
+        @Bindable var bindable = model
+        Text("Root")
+            .sheet(isPresented: $bindable.showSheet) {
+                ChildCacheEditorView(initialText: "New Book")
+            }
+    }
+}
+
+private func viewHost(for hwnd: HWND) -> Win32ViewHost? {
+    guard className(of: hwnd) == "SwiftUIContainer" else { return nil }
+    let userData = win32_GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+    guard userData != 0 else { return nil }
+    return Unmanaged<Win32ViewHost>.fromOpaque(
+        UnsafeMutableRawPointer(bitPattern: Int(userData))!
+    ).takeUnretainedValue()
+}
+
+private func findFirstViewHost(in parent: HWND, excluding: HWND) -> Win32ViewHost? {
+    var child = GetWindow(parent, UINT(GW_CHILD))
+    while let c = child {
+        if c != excluding, className(of: c) == "SwiftUIContainer" {
+            let userData = win32_GetWindowLongPtrW(c, GWLP_USERDATA)
+            if userData != 0 {
+                return Unmanaged<Win32ViewHost>.fromOpaque(
+                    UnsafeMutableRawPointer(bitPattern: Int(userData))!
+                ).takeUnretainedValue()
+            }
+        }
+        if let nested = findFirstViewHost(in: c, excluding: excluding) {
+            return nested
+        }
+        child = GetWindow(c, UINT(GW_HWNDNEXT))
+    }
+    return nil
+}
+
+private func findWindowByClass(in parent: HWND, className targetClass: String) -> HWND? {
+    if className(of: parent) == targetClass {
+        return parent
+    }
+    var child = GetWindow(parent, UINT(GW_CHILD))
+    while let c = child {
+        if let found = findWindowByClass(in: c, className: targetClass) {
+            return found
+        }
+        child = GetWindow(c, UINT(GW_HWNDNEXT))
+    }
+    return nil
+}

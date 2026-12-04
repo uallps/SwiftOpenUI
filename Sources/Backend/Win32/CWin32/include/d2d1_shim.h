@@ -18,6 +18,9 @@
 #define _UNICODE
 #define WIN32_LEAN_AND_MEAN
 
+#define WINVER 0x0A00
+#define _WIN32_WINNT 0x0A00
+#include <windef.h>
 #include <windows.h>
 
 // Opaque handles for D2D/DWrite COM objects.
@@ -200,6 +203,14 @@ HRESULT dwrite_CreateTextFormat(
     int italic,    // 0 = normal, 1 = italic
     DWriteTextFormat *ppFormat
 );
+HRESULT dwrite_CreateTextFormatWithWeight(
+    DWriteFactory factory,
+    const WCHAR *fontFamily,
+    float fontSize,
+    int weight,    // DWRITE_FONT_WEIGHT numeric value (100..900, e.g. 400 normal, 700 bold)
+    int italic,    // 0 = normal, 1 = italic
+    DWriteTextFormat *ppFormat
+);
 void dwrite_TextFormat_Release(DWriteTextFormat format);
 
 // Set text alignment on a format
@@ -227,6 +238,20 @@ HRESULT dwrite_TextLayout_GetMetrics(
     float *outHeight
 );
 
+// Measure text with wrapping and optional line limit.
+HRESULT dwrite_MeasureTextStyled(
+    DWriteFactory factory,
+    const WCHAR *text,
+    UINT32 textLength,
+    DWriteTextFormat format,
+    float maxWidth,
+    float maxHeight,
+    int maxLines,
+    float *outWidth,
+    float *outHeight,
+    UINT32 *outLineCount
+);
+
 // Draw text on a D2D render target
 void d2d1_RenderTarget_DrawText(
     D2DRenderTarget target,
@@ -235,6 +260,24 @@ void d2d1_RenderTarget_DrawText(
     DWriteTextFormat format,
     D2DBrush brush,
     float x, float y, float width, float height
+);
+
+// Draw styled text via IDWriteTextLayout with alignment, wrapping,
+// max line limit, ellipsis trimming, strikethrough, underline, and clipping.
+// alignment: 0 = leading, 1 = trailing, 2 = center
+// maxLines:  0 = unlimited, >0 = clamp to at most maxLines lines
+void d2d1_RenderTarget_DrawTextStyled(
+    D2DRenderTarget target,
+    DWriteFactory dwriteFactory,
+    const WCHAR *text,
+    UINT32 textLength,
+    DWriteTextFormat format,
+    D2DBrush brush,
+    float x, float y, float width, float height,
+    int alignment,
+    int maxLines,
+    int strikethrough,
+    int underline
 );
 
 // Draw a line between two points
