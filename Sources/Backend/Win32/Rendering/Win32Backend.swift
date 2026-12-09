@@ -814,14 +814,64 @@ public struct Win32Backend: RenderBackend {
                 DispatchMessageW(&msg)
             }
 
-            // Pump Foundation sources (Timer, etc.) on the main RunLoop.
-            // Use RunLoop.main explicitly and pump both .default and .common modes
-            // so Timer.scheduledTimer callbacks fire reliably on Windows.
-            let limit = Date(timeIntervalSinceNow: 0.005)
-            _ = RunLoop.main.run(mode: .default, before: limit)
-            _ = RunLoop.main.run(mode: .common, before: limit)
+            // Pump ready Foundation sources (Timer, MainActor/libdispatch main queue)
+            // without blocking Win32 message dispatch.
+            win32PumpFoundationRunLoopOnce()
+
+            // If Foundation work posted Win32 messages (e.g. WM_SWIFTUI_REBUILD),
+            // process them immediately instead of sleeping.
+            if PeekMessageW(&msg, nil, 0, 0, UINT(PM_NOREMOVE)) {
+                continue
+            }
+
+            // If another Foundation timer became due immediately, pump once more before sleeping.
+            var waitMs = win32ComputeRunLoopWaitMs()
+            if waitMs == 0 {
+                win32PumpFoundationRunLoopOnce(maxIterations: 1)
+                if PeekMessageW(&msg, nil, 0, 0, UINT(PM_NOREMOVE)) {
+                    continue
+                }
+                waitMs = max(1, win32ComputeRunLoopWaitMs())
+            }
+
+            // Sleep until the next Win32 message arrives OR the next Foundation
+            // timer / 16ms tick, avoiding 100% CPU busy-waiting.
+            _ = win32_MsgWaitForInput(waitMs)
         }
     }
+}
+
+/// Pump ready Foundation RunLoop sources (Timer, Dispatch main) without blocking Win32 input.
+internal func win32PumpFoundationRunLoopOnce(maxIterations: Int = 8) {
+    for _ in 0..<maxIterations {
+        let ran = RunLoop.main.run(mode: .default, before: Date())
+        guard ran else { break }
+        if let next = RunLoop.main.limitDate(forMode: .default),
+           next.timeIntervalSinceNow > 0 {
+            break
+        }
+    }
+    _ = RunLoop.main.run(mode: .common, before: Date())
+}
+
+/// Compute how long the hybrid Win32 message loop should sleep (in ms) before the next
+/// Foundation timer is due, clamped to [0, maxWaitMs].
+internal func win32ComputeRunLoopWaitMs(maxWaitMs: DWORD = 16) -> DWORD {
+    let defaultDate = RunLoop.main.limitDate(forMode: .default)
+    let commonDate = RunLoop.main.limitDate(forMode: .common)
+    let earliest: Date?
+    switch (defaultDate, commonDate) {
+    case let (d?, c?): earliest = min(d, c)
+    case let (d?, nil): earliest = d
+    case let (nil, c?): earliest = c
+    case (nil, nil): earliest = nil
+    }
+    guard let nextDate = earliest else { return maxWaitMs }
+    let intervalMs = nextDate.timeIntervalSinceNow * 1000.0
+    if intervalMs <= 0 {
+        return 0
+    }
+    return DWORD(min(Double(maxWaitMs), max(1.0, intervalMs.rounded(.up))))
 }
 
 /// Recursively render a Scene.

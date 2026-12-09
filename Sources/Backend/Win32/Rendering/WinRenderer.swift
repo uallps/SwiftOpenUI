@@ -85,7 +85,7 @@ private func winRenderStatefulView<V: View>(_ view: V, in context: RenderContext
                 provider.anyStorage.restoreValue(from: old)
             }
         }
-        parentHost.childStateCache[key] = providers.map { $0.anyStorage }
+        parentHost.recordChildState(key: key, storages: providers.map { $0.anyStorage })
     }
 
     let host = Win32ViewHost(
@@ -115,6 +115,7 @@ private func winRenderStatefulView<V: View>(_ view: V, in context: RenderContext
     // Inside a host's tracked body pass the body is built after that pass
     // (see win32DeferStatefulBuild), with this point's navigation context.
     let navigationContext = getCurrentNavigationContext()
+    var wasDeferred = false
     let build = {
         let previousNavigation = getCurrentNavigationContext()
         setCurrentNavigationContext(navigationContext)
@@ -131,13 +132,20 @@ private func winRenderStatefulView<V: View>(_ view: V, in context: RenderContext
 
         if let child = childHwnd {
             host.addChild(child)
+            if wasDeferred {
+                win32NotifyChildSizeChanged(host.container)
+            }
         }
         setCurrentEnvironment(previousEnv)
         setCurrentNavigationContext(previousNavigation)
     }
-    if !win32DeferStatefulBuild(build) {
+    if win32DeferStatefulBuild({
+        wasDeferred = true
         build()
+    }) {
+        return host.container
     }
+    build()
     return host.container
 }
 
@@ -600,6 +608,7 @@ private func registerD2DViewClassIfNeeded(hInstance: HINSTANCE) {
     wc.style = UINT(CS_HREDRAW | CS_VREDRAW)
     wc.lpfnWndProc = DefWindowProcW
     wc.hInstance = hInstance
+    wc.hCursor = LoadCursorW(nil, win32_IDC_ARROW())
     wc.hbrBackground = nil
     wc.lpszClassName = d2dViewClassName
     RegisterClassExW(&wc)
@@ -1263,8 +1272,10 @@ class FlatButtonState {
 
     func ensureTarget(width: UInt32, height: UInt32) {
         guard width > 0, height > 0 else { return }
-        if let old = renderTarget { D2DRenderer.shared.releaseRenderTarget(old) }
-        if let old = brush { D2DRenderer.shared.releaseBrush(old) }
+        if let rt = renderTarget {
+            D2DRenderer.shared.resize(rt, width: width, height: height)
+            return
+        }
         renderTarget = D2DRenderer.shared.createRenderTarget(for: hwnd, width: width, height: height)
         if let rt = renderTarget { brush = D2DRenderer.shared.createBrush(rt, r: 0, g: 0, b: 0) }
     }
@@ -2345,6 +2356,32 @@ let paddingLayoutProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSubclass
         }
         return 0
 
+    case WM_SWIFTUI_CHILD_SIZE_CHANGED:
+        if dwRefData != 0 {
+            let info = Unmanaged<PaddingLayoutInfo>.fromOpaque(
+                UnsafeMutableRawPointer(bitPattern: UInt(dwRefData))!
+            ).takeUnretainedValue()
+            var childRect = RECT()
+            GetWindowRect(info.child, &childRect)
+            let childW = childRect.right - childRect.left
+            let childH = childRect.bottom - childRect.top
+            let naturalW = childW + info.leading + info.trailing
+            let naturalH = childH + info.top + info.bottom
+            var cur = RECT()
+            GetWindowRect(hwnd!, &cur)
+            let curW = cur.right - cur.left
+            let curH = cur.bottom - cur.top
+            let targetW = max(curW, naturalW)
+            let targetH = max(curH, naturalH)
+            if targetW != curW || targetH != curH {
+                SetWindowPos(hwnd!, nil, 0, 0, targetW, targetH, UINT(SWP_NOZORDER | SWP_NOMOVE))
+            }
+            propagateExpandFlags(from: info.child, to: hwnd!)
+            performPaddingLayout(container: hwnd!, info: info)
+            win32NotifyChildSizeChanged(hwnd!)
+        }
+        return 0
+
     case UINT(WM_NCDESTROY):
         if dwRefData != 0 {
             Unmanaged<PaddingLayoutInfo>.fromOpaque(
@@ -2466,9 +2503,9 @@ extension FrameView: WinRenderable {
 class FrameLayoutInfo {
     let child: HWND
     let alignment: Alignment
-    let childNaturalSize: ViewSize
-    let expandsToFillWidth: Bool
-    let expandsToFillHeight: Bool
+    var childNaturalSize: ViewSize
+    var expandsToFillWidth: Bool
+    var expandsToFillHeight: Bool
     // Original constraints for resize-time recomputation
     let frameWidth: Double?
     let frameHeight: Double?
@@ -2578,6 +2615,51 @@ let frameLayoutProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSubclass, 
         }
         if let root = findRootWindow(from: hwnd!) as HWND? {
             return SendMessageW(root, uMsg, wParam, lParam)
+        }
+        return 0
+
+    case WM_SWIFTUI_CHILD_SIZE_CHANGED:
+        if dwRefData != 0 {
+            let info = Unmanaged<FrameLayoutInfo>.fromOpaque(
+                UnsafeMutableRawPointer(bitPattern: UInt(dwRefData))!
+            ).takeUnretainedValue()
+            var childRect = RECT()
+            GetWindowRect(info.child, &childRect)
+            info.childNaturalSize = ViewSize(
+                width: Double(childRect.right - childRect.left),
+                height: Double(childRect.bottom - childRect.top)
+            )
+            info.expandsToFillWidth = GetPropW(info.child, colorExpandPropName) != nil || shouldExpandWidth(info.child)
+            info.expandsToFillHeight = GetPropW(info.child, colorExpandPropName) != nil || shouldExpandHeight(info.child)
+
+            let result = computeFrameLayout(
+                childNaturalSize: info.childNaturalSize,
+                width: info.frameWidth, height: info.frameHeight,
+                minWidth: info.frameMinWidth, minHeight: info.frameMinHeight,
+                maxWidth: info.frameMaxWidth, maxHeight: info.frameMaxHeight,
+                alignment: info.alignment,
+                expandsToFillWidth: info.expandsToFillWidth,
+                expandsToFillHeight: info.expandsToFillHeight
+            )
+            let naturalW = Int32(ceil(result.containerSize.width))
+            let naturalH = Int32(ceil(result.containerSize.height))
+            var cur = RECT()
+            GetWindowRect(hwnd!, &cur)
+            let curW = cur.right - cur.left
+            let curH = cur.bottom - cur.top
+            let targetW = max(curW, naturalW)
+            let targetH = max(curH, naturalH)
+            if targetW != curW || targetH != curH {
+                SetWindowPos(hwnd!, nil, 0, 0, targetW, targetH, UINT(SWP_NOZORDER | SWP_NOMOVE))
+            }
+            if info.frameMaxWidth == .infinity || (info.expandsToFillWidth && info.frameWidth == nil && info.frameMaxWidth == nil) {
+                markExpandWidth(hwnd!)
+            }
+            if info.frameMaxHeight == .infinity || (info.expandsToFillHeight && info.frameHeight == nil && info.frameMaxHeight == nil) {
+                markExpandHeight(hwnd!)
+            }
+            layoutFrameChild(in: hwnd!, info: info)
+            win32NotifyChildSizeChanged(hwnd!)
         }
         return 0
 
@@ -2789,6 +2871,28 @@ let foregroundColorProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSubcla
         if let root = findRootWindow(from: hwnd!) as HWND? {
             return SendMessageW(root, uMsg, wParam, lParam)
         }
+        return 0
+
+    case WM_SWIFTUI_CHILD_SIZE_CHANGED:
+        var childRect = RECT()
+        GetWindowRect(info.child, &childRect)
+        let childW = childRect.right - childRect.left
+        let childH = childRect.bottom - childRect.top
+        var cur = RECT()
+        GetWindowRect(hwnd!, &cur)
+        let curW = cur.right - cur.left
+        let curH = cur.bottom - cur.top
+        let targetW = max(curW, childW)
+        let targetH = max(curH, childH)
+        if targetW != curW || targetH != curH {
+            SetWindowPos(hwnd!, nil, 0, 0, targetW, targetH, UINT(SWP_NOZORDER | SWP_NOMOVE))
+        }
+        propagateExpandFlags(from: info.child, to: hwnd!)
+        var clientRect = RECT()
+        GetClientRect(hwnd, &clientRect)
+        SetWindowPos(info.child, nil, 0, 0,
+                     clientRect.right - clientRect.left, clientRect.bottom - clientRect.top, UINT(SWP_NOZORDER))
+        win32NotifyChildSizeChanged(hwnd!)
         return 0
 
     case UINT(WM_NCDESTROY):
@@ -3012,6 +3116,28 @@ let backgroundProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSubclass, d
         }
         return 0
 
+    case WM_SWIFTUI_CHILD_SIZE_CHANGED:
+        var childRect = RECT()
+        GetWindowRect(info.child, &childRect)
+        let childW = childRect.right - childRect.left
+        let childH = childRect.bottom - childRect.top
+        var cur = RECT()
+        GetWindowRect(hwnd!, &cur)
+        let curW = cur.right - cur.left
+        let curH = cur.bottom - cur.top
+        let targetW = max(curW, childW)
+        let targetH = max(curH, childH)
+        if targetW != curW || targetH != curH {
+            SetWindowPos(hwnd!, nil, 0, 0, targetW, targetH, UINT(SWP_NOZORDER | SWP_NOMOVE))
+        }
+        propagateExpandFlags(from: info.child, to: hwnd!)
+        var clientRect = RECT()
+        GetClientRect(hwnd, &clientRect)
+        SetWindowPos(info.child, nil, 0, 0,
+                     clientRect.right - clientRect.left, clientRect.bottom - clientRect.top, UINT(SWP_NOZORDER))
+        win32NotifyChildSizeChanged(hwnd!)
+        return 0
+
     case UINT(WM_NCDESTROY):
         Unmanaged<BackgroundInfo>.fromOpaque(
             UnsafeMutableRawPointer(bitPattern: UInt(dwRefData))!
@@ -3116,6 +3242,35 @@ let backgroundShapeProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSubcla
         if let root = findRootWindow(from: hwnd!) as HWND? {
             return SendMessageW(root, uMsg, wParam, lParam)
         }
+        return 0
+
+    case WM_SWIFTUI_CHILD_SIZE_CHANGED:
+        var childRect = RECT()
+        GetWindowRect(info.content, &childRect)
+        let childW = childRect.right - childRect.left
+        let childH = childRect.bottom - childRect.top
+        var cur = RECT()
+        GetWindowRect(hwnd!, &cur)
+        let curW = cur.right - cur.left
+        let curH = cur.bottom - cur.top
+        let targetW = max(curW, childW)
+        let targetH = max(curH, childH)
+        if targetW != curW || targetH != curH {
+            SetWindowPos(hwnd!, nil, 0, 0, targetW, targetH, UINT(SWP_NOZORDER | SWP_NOMOVE))
+        }
+        propagateExpandFlags(from: info.content, to: hwnd!)
+        var rect = RECT()
+        GetClientRect(hwnd, &rect)
+        let w = rect.right - rect.left
+        let h = rect.bottom - rect.top
+        if let bg = info.background {
+            placeBackgroundLayer(bg, in: (w, h), natural: info.backgroundNatural,
+                                 expandsWidth: info.backgroundExpandsWidth,
+                                 expandsHeight: info.backgroundExpandsHeight,
+                                 alignment: info.alignment)
+        }
+        SetWindowPos(info.content, nil, 0, 0, w, h, UINT(SWP_NOZORDER))
+        win32NotifyChildSizeChanged(hwnd!)
         return 0
 
     case UINT(WM_NCDESTROY):
@@ -4013,7 +4168,7 @@ extension ScrollView: WinRenderable {
 
 private class ScrollViewState {
     let child: HWND
-    let contentHeight: Int32
+    var contentHeight: Int32
     var scrollY: Int32 = 0
 
     init(child: HWND, contentHeight: Int32) {
@@ -4056,6 +4211,7 @@ private func registerScrollViewClassIfNeeded(hInstance: HINSTANCE) {
     wc.style = UINT(CS_HREDRAW | CS_VREDRAW)
     wc.lpfnWndProc = scrollViewWndProc
     wc.hInstance = hInstance
+    wc.hCursor = LoadCursorW(nil, win32_IDC_ARROW())
     wc.hbrBackground = GetSysColorBrush(COLOR_WINDOW)
     wc.lpszClassName = scrollViewClassName
     RegisterClassExW(&wc)
@@ -4136,6 +4292,9 @@ private let scrollViewWndProc: WNDPROC = { (hwnd, uMsg, wParam, lParam) in
         }
         return 0
 
+    case UINT(WM_ERASEBKGND):
+        return eraseWithInheritedBackground(hwnd: hwnd!, wParam: wParam)
+
     case UINT(WM_CTLCOLORSTATIC), UINT(WM_CTLCOLORBTN):
         if let parent = GetParent(hwnd!) {
             return SendMessageW(parent, uMsg, wParam, lParam)
@@ -4143,6 +4302,35 @@ private let scrollViewWndProc: WNDPROC = { (hwnd, uMsg, wParam, lParam) in
         let hdc = HDC(bitPattern: Int(bitPattern: UInt(wParam)))
         SetBkMode(hdc, TRANSPARENT)
         return LRESULT(Int(bitPattern: GetSysColorBrush(COLOR_WINDOW)))
+
+    case WM_SWIFTUI_CHILD_SIZE_CHANGED:
+        let userData = win32_GetWindowLongPtrW(hwnd!, GWLP_USERDATA)
+        if userData != 0 {
+            let state = Unmanaged<ScrollViewState>.fromOpaque(
+                UnsafeMutableRawPointer(bitPattern: Int(userData))!
+            ).takeUnretainedValue()
+            var childRect = RECT()
+            GetWindowRect(state.child, &childRect)
+            let contentW = childRect.right - childRect.left
+            let contentH = childRect.bottom - childRect.top
+            state.contentHeight = contentH
+
+            var rect = RECT()
+            GetClientRect(hwnd, &rect)
+            var visibleW = rect.right - rect.left
+            let visibleH = rect.bottom - rect.top
+            if visibleW == 0 && visibleH == 0 {
+                let displayH = min(contentH, px(200, for: hwnd!))
+                SetWindowPos(hwnd!, nil, 0, 0, contentW, displayH, UINT(SWP_NOZORDER | SWP_NOMOVE))
+                GetClientRect(hwnd, &rect)
+                visibleW = rect.right - rect.left
+            }
+            let childW = max(visibleW, contentW)
+            SetWindowPos(state.child, nil, 0, -state.scrollY, childW, state.contentHeight, UINT(SWP_NOZORDER))
+            updateScrollRange(hwnd!, state: state)
+            win32NotifyChildSizeChanged(hwnd!)
+        }
+        return 0
 
     case UINT(WM_NCDESTROY):
         let userData = win32_GetWindowLongPtrW(hwnd!, GWLP_USERDATA)
@@ -4899,6 +5087,8 @@ private func win32PresentSheet<Sheet: View>(
         env.dismiss = DismissAction { DestroyWindow(sheetHwnd) }
     }
     setCurrentEnvironment(env)
+    let previousHost = Win32ViewHost.current
+    Win32ViewHost.current = nil
     if let sheetChild = winRenderView(sheet, in: sheetContext) {
         var rect = RECT()
         GetClientRect(sheetHwnd, &rect)
@@ -4912,6 +5102,7 @@ private func win32PresentSheet<Sheet: View>(
             UINT(SWP_NOZORDER)
         )
     }
+    Win32ViewHost.current = previousHost
     setCurrentEnvironment(previousEnv)
 
     let infoPtr = Unmanaged.passRetained(dismissInfo).toOpaque()
@@ -5434,8 +5625,10 @@ private class SegmentedControlState {
 
     func ensureTarget(width: UInt32, height: UInt32) {
         guard width > 0, height > 0 else { return }
-        if let old = renderTarget { D2DRenderer.shared.releaseRenderTarget(old) }
-        if let old = brush { D2DRenderer.shared.releaseBrush(old) }
+        if let rt = renderTarget {
+            D2DRenderer.shared.resize(rt, width: width, height: height)
+            return
+        }
         renderTarget = D2DRenderer.shared.createRenderTarget(for: hwnd, width: width, height: height)
         if let rt = renderTarget { brush = D2DRenderer.shared.createBrush(rt, r: 0, g: 0, b: 0) }
     }
@@ -7104,11 +7297,24 @@ private let splitViewLayoutProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, u
         }
         return DefSubclassProc(hwnd, uMsg, wParam, lParam)
 
+    case UINT(WM_CAPTURECHANGED):
+        state.draggingDivider = 0
+        return DefSubclassProc(hwnd, uMsg, wParam, lParam)
+
     case UINT(WM_SETCURSOR):
-        // Let WM_MOUSEMOVE handle cursor changes for divider area
         if state.draggingDivider > 0 {
             SetCursor(LoadCursorW(nil, win32_IDC_SIZEWE()))
             return 1  // handled
+        }
+        if Int32(win32_LOWORD(DWORD_PTR(lParam))) == HTCLIENT,
+           HWND(bitPattern: Int(wParam)) == hwnd {
+            var pt = POINT()
+            GetCursorPos(&pt)
+            ScreenToClient(hwnd, &pt)
+            if state.hitTestDivider(x: pt.x) > 0 {
+                SetCursor(LoadCursorW(nil, win32_IDC_SIZEWE()))
+                return 1  // handled
+            }
         }
         return DefSubclassProc(hwnd, uMsg, wParam, lParam)
 
@@ -7124,6 +7330,16 @@ private let splitViewLayoutProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, u
             return SendMessageW(parentHwnd, uMsg, wParam, lParam)
         }
         return DefSubclassProc(hwnd, uMsg, wParam, lParam)
+
+    case WM_SWIFTUI_CHILD_SIZE_CHANGED:
+        let columnHwnds = [state.sidebarHwnd, state.contentHwnd, state.detailHwnd].compactMap { $0 }
+        if columnHwnds.contains(where: { shouldExpandWidth($0) }) { markExpandWidth(hwnd!) }
+        if columnHwnds.contains(where: { shouldExpandHeight($0) }) { markExpandHeight(hwnd!) }
+        var rect = RECT()
+        GetClientRect(hwnd, &rect)
+        state.layout(containerW: rect.right, containerH: rect.bottom)
+        win32NotifyChildSizeChanged(hwnd!)
+        return 0
 
     case UINT(WM_NCDESTROY):
         Unmanaged<SplitViewState>.fromOpaque(
@@ -9077,17 +9293,30 @@ extension BlurView: WinRenderable {
 // The handler object is shared across all subclassed HWNDs. Each HWND holds
 // its own retain via Unmanaged.passRetained; WM_NCDESTROY releases it.
 
+private func isInteractiveTapChild(_ hwnd: HWND) -> Bool {
+    var refData: DWORD_PTR = 0
+    if GetWindowSubclass(hwnd, flatButtonProc, 48, &refData) {
+        return true
+    }
+    let cls = win32ClassName(hwnd)
+    return cls == "SwiftUICustomButton" || cls == "Button" || cls == "Edit"
+}
+
 /// Install a subclass proc recursively on an HWND and all its descendants.
 /// The handler is passRetained for each HWND, so WM_NCDESTROY must release.
 private func installGestureRecursively<T: AnyObject>(
-    on hwnd: HWND, handler: T, proc: SUBCLASSPROC, subclassID: UINT_PTR
+    on hwnd: HWND, handler: T, proc: SUBCLASSPROC, subclassID: UINT_PTR,
+    skipInteractiveChildren: Bool = false
 ) {
     let ptr = Unmanaged.passRetained(handler).toOpaque()
     SetWindowSubclass(hwnd, proc, subclassID, DWORD_PTR(UInt(bitPattern: ptr)))
 
     var child = GetWindow(hwnd, UINT(GW_CHILD))
     while let c = child {
-        installGestureRecursively(on: c, handler: handler, proc: proc, subclassID: subclassID)
+        if !(skipInteractiveChildren && isInteractiveTapChild(c)) {
+            installGestureRecursively(on: c, handler: handler, proc: proc, subclassID: subclassID,
+                                      skipInteractiveChildren: skipInteractiveChildren)
+        }
         child = GetWindow(c, UINT(GW_HWNDNEXT))
     }
 }
@@ -9103,7 +9332,8 @@ extension TapGestureView: WinRenderable {
         let handler = TapGestureHandler(requiredCount: count,
                                         action: bindActionToCurrentEnvironment(action))
         installGestureRecursively(on: hwnd, handler: handler,
-                                  proc: tapGestureProc, subclassID: tapGestureSubclassID)
+                                  proc: tapGestureProc, subclassID: tapGestureSubclassID,
+                                  skipInteractiveChildren: true)
         return hwnd
     }
 }
@@ -9149,15 +9379,15 @@ private let tapGestureProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSub
             handler.action()
         } else {
             let doubleClickTime = GetDoubleClickTime()
-            if (now - handler.lastClickTime) <= doubleClickTime {
+            if handler.clickCount > 0 && (now &- handler.lastClickTime) <= doubleClickTime {
                 handler.clickCount += 1
             } else {
                 handler.clickCount = 1
             }
             handler.lastClickTime = now
             if handler.clickCount >= handler.requiredCount {
-                handler.action()
                 handler.clickCount = 0
+                handler.action()
             }
         }
         return DefSubclassProc(hwnd, uMsg, wParam, lParam)
@@ -9306,6 +9536,7 @@ private class DragGestureHandler {
     var dragging: Bool = false  // distance threshold exceeded, drag is active
     var startX: Double = 0
     var startY: Double = 0
+    var interactiveHosts: [Win32ViewHost] = []
 
     init(onChanged: ((DragGestureValue) -> Void)?, onEnded: ((DragGestureValue) -> Void)?,
          minimumDistance: Double, rootHwnd: HWND) {
@@ -9313,6 +9544,27 @@ private class DragGestureHandler {
         self.onEnded = onEnded
         self.minimumDistance = minimumDistance
         self.rootHwnd = rootHwnd
+    }
+
+    /// Defer state-driven rebuilds on all ancestor view hosts while the pointer
+    /// is down: a rebuild destroys the gesture's HWND and drops SetCapture.
+    func beginInteractiveIfNeeded() {
+        guard interactiveHosts.isEmpty else { return }
+        var current: HWND? = rootHwnd
+        while let host = findContainingViewHost(from: current) {
+            host.beginInteractiveUpdate()
+            interactiveHosts.append(host)
+            current = GetParent(host.container)
+        }
+    }
+
+    func endInteractiveIfNeeded() {
+        guard !interactiveHosts.isEmpty else { return }
+        let hosts = interactiveHosts
+        interactiveHosts.removeAll()
+        for host in hosts.reversed() {
+            host.endInteractiveUpdate()
+        }
     }
 }
 
@@ -9335,7 +9587,19 @@ private let dragGestureProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSu
         handler.startY = Double(pt.y)
         handler.tracking = true
         handler.dragging = false
+        handler.beginInteractiveIfNeeded()
         SetCapture(handler.rootHwnd)
+        if handler.minimumDistance <= 0 {
+            handler.dragging = true
+            let scale = dpiScaleFactor(for: handler.rootHwnd)
+            let value = DragGestureValue(
+                startLocation: (x: handler.startX / scale, y: handler.startY / scale),
+                location: (x: handler.startX / scale, y: handler.startY / scale),
+                translation: (width: 0, height: 0)
+            )
+            handler.onChanged?(value)
+            RedrawWindow(handler.rootHwnd, nil, nil, UINT(RDW_INVALIDATE | RDW_ALLCHILDREN))
+        }
         return DefSubclassProc(hwnd, uMsg, wParam, lParam)
 
     case UINT(WM_MOUSEMOVE):
@@ -9372,7 +9636,6 @@ private let dragGestureProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSu
             let wasDragging = handler.dragging
             handler.tracking = false
             handler.dragging = false
-            ReleaseCapture()
             if wasDragging {
                 var pt = POINT(x: LONG(win32_GET_X_LPARAM(lParam)), y: LONG(win32_GET_Y_LPARAM(lParam)))
                 if hwnd != handler.rootHwnd {
@@ -9390,15 +9653,21 @@ private let dragGestureProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSu
                 // Invalidate so Canvas repaints with the committed stroke
                 RedrawWindow(hwnd, nil, nil, UINT(RDW_INVALIDATE | RDW_ALLCHILDREN))
             }
+            ReleaseCapture()
+            handler.endInteractiveIfNeeded()
         }
         return DefSubclassProc(hwnd, uMsg, wParam, lParam)
 
     case UINT(WM_CAPTURECHANGED):
-        handler.tracking = false
-        handler.dragging = false
+        if handler.tracking {
+            handler.tracking = false
+            handler.dragging = false
+            handler.endInteractiveIfNeeded()
+        }
         return DefSubclassProc(hwnd, uMsg, wParam, lParam)
 
     case UINT(WM_NCDESTROY):
+        handler.endInteractiveIfNeeded()
         Unmanaged<DragGestureHandler>.fromOpaque(
             UnsafeMutableRawPointer(bitPattern: UInt(dwRefData))!
         ).release()
@@ -10231,6 +10500,92 @@ extension DrawingContext {
         c.m21 *= Float(x); c.m22 *= Float(y)
         d2d1_RenderTarget_SetTransform(c.renderTarget,
             c.m11, c.m12, c.m21, c.m22, c.dx, c.dy)
+    }
+
+    public func translate(x: Double, y: Double) {
+        let c = ctx
+        let tx = Float(x), ty = Float(y)
+        c.dx += tx * c.m11 + ty * c.m21
+        c.dy += tx * c.m12 + ty * c.m22
+        d2d1_RenderTarget_SetTransform(c.renderTarget,
+            c.m11, c.m12, c.m21, c.m22, c.dx, c.dy)
+    }
+
+    public func rotate(_ angle: Double) {
+        let c = ctx
+        let cosA = Float(cos(angle))
+        let sinA = Float(sin(angle))
+        let nm11 = cosA * c.m11 + sinA * c.m21
+        let nm12 = cosA * c.m12 + sinA * c.m22
+        let nm21 = -sinA * c.m11 + cosA * c.m21
+        let nm22 = -sinA * c.m12 + cosA * c.m22
+        c.m11 = nm11; c.m12 = nm12
+        c.m21 = nm21; c.m22 = nm22
+        d2d1_RenderTarget_SetTransform(c.renderTarget,
+            c.m11, c.m12, c.m21, c.m22, c.dx, c.dy)
+    }
+
+    // MARK: - Text
+
+    public func drawText(
+        _ text: String,
+        x: Double,
+        y: Double,
+        width: Double,
+        height: Double,
+        fontSize: Double = 14,
+        weight: FontWeight = .regular,
+        design: FontDesign = .default,
+        italic: Bool = false,
+        alignment: TextAlignment = .leading,
+        lineLimit: Int? = nil,
+        truncationMode: TruncationMode = .tail,
+        strikethrough: Bool = false,
+        underline: Bool = false
+    ) {
+        guard !text.isEmpty, width > 0, height > 0 else { return }
+        let c = ctx
+        let family = dwriteFontFamily(for: design)
+        let dwWeight = dwriteFontWeight(for: weight)
+        guard let fmt = D2DRenderer.shared.textFormat(
+            fontFamily: family,
+            fontSize: Float(fontSize),
+            weight: dwWeight,
+            italic: italic
+        ) else { return }
+
+        c.applyColor()
+        let alignCode: Int
+        switch alignment {
+        case .leading:  alignCode = 0
+        case .trailing: alignCode = 1
+        case .center:   alignCode = 2
+        }
+        let maxLines = lineLimit ?? 0
+        let fw = Float(width)
+        let fh = Float(height)
+        let drawn = d2dTruncatedText(
+            text,
+            mode: truncationMode,
+            format: fmt,
+            maxWidth: fw,
+            maxHeight: fh,
+            maxLines: maxLines
+        )
+        D2DRenderer.shared.drawTextStyled(
+            drawn,
+            target: c.renderTarget,
+            format: fmt,
+            brush: c.brush,
+            x: Float(x),
+            y: Float(y),
+            width: fw,
+            height: fh,
+            alignment: alignCode,
+            maxLines: maxLines,
+            strikethrough: strikethrough,
+            underline: underline
+        )
     }
 
     // MARK: - Path-based drawing (SwiftUI-compatible)
