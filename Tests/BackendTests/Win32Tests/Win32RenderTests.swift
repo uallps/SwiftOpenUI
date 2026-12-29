@@ -5310,6 +5310,1380 @@ extension Win32RenderTests {
         model.showSheet = false
         pumpWindowMessages(for: testWindow, timeoutMs: 30)
     }
+
+    func testWin32ZStackChildZOrderFrontToBack() throws {
+        let ctx = testContext()
+        let zstack = try XCTUnwrap(winRenderView(ZStack(alignment: .center) {
+            Text("Back")
+            Text("Front")
+        }, in: ctx))
+
+        let topmost = try XCTUnwrap(GetWindow(zstack, UINT(GW_CHILD)))
+        let behind = try XCTUnwrap(GetWindow(topmost, UINT(GW_HWNDNEXT)))
+        XCTAssertEqual(windowText(of: topmost), "Front")
+        XCTAssertEqual(windowText(of: behind), "Back")
+        XCTAssertNotEqual(GetWindowLongPtrW(topmost, GWL_STYLE) & LONG_PTR(WS_CLIPSIBLINGS), 0)
+        XCTAssertNotEqual(GetWindowLongPtrW(behind, GWL_STYLE) & LONG_PTR(WS_CLIPSIBLINGS), 0)
+    }
+
+    func testWin32OverlayAndBackgroundFallbackZOrder() throws {
+        let ctx = testContext()
+        let overlayContainer = try XCTUnwrap(winRenderView(
+            Text("Base").overlay(Text("Badge"), alignment: .topTrailing),
+            in: ctx
+        ))
+        let topOverlay = try XCTUnwrap(GetWindow(overlayContainer, UINT(GW_CHILD)))
+        let baseContent = try XCTUnwrap(GetWindow(topOverlay, UINT(GW_HWNDNEXT)))
+        XCTAssertEqual(windowText(of: topOverlay), "Badge")
+        XCTAssertEqual(windowText(of: baseContent), "Base")
+
+        let bgContainer = try XCTUnwrap(winRenderView(
+            Text("Foreground").background(HStack { Text("Behind") }),
+            in: ctx
+        ))
+        let topFg = try XCTUnwrap(GetWindow(bgContainer, UINT(GW_CHILD)))
+        let behindBg = try XCTUnwrap(GetWindow(topFg, UINT(GW_HWNDNEXT)))
+        XCTAssertEqual(windowText(of: topFg), "Foreground")
+        XCTAssertNotEqual(behindBg, topFg)
+    }
+
+    func testWin32OpacityScrimExpandsAndHandlesTap() throws {
+        let ctx = testContext()
+        var tapped = false
+        let zstack = try XCTUnwrap(winRenderView(ZStack(alignment: .center) {
+            VStack(spacing: 0) { Color.white }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 0) { Color.black }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .opacity(0.45)
+                .onTapGesture {
+                    tapped = true
+                }
+            Text("Card")
+        }, in: ctx))
+
+        let cardHwnd = try XCTUnwrap(GetWindow(zstack, UINT(GW_CHILD)))
+        let scrimHwnd = try XCTUnwrap(GetWindow(cardHwnd, UINT(GW_HWNDNEXT)))
+        let backdropHwnd = try XCTUnwrap(GetWindow(scrimHwnd, UINT(GW_HWNDNEXT)))
+        XCTAssertEqual(windowText(of: cardHwnd), "Card")
+        XCTAssertNotEqual(backdropHwnd, scrimHwnd)
+        XCTAssertTrue(shouldExpandWidth(scrimHwnd))
+        XCTAssertTrue(shouldExpandHeight(scrimHwnd))
+
+        SetWindowPos(zstack, nil, 0, 0, 300, 200, UINT(SWP_NOZORDER | SWP_NOMOVE))
+        _ = SendMessageW(scrimHwnd, UINT(WM_LBUTTONDOWN), 0, 0)
+        _ = SendMessageW(scrimHwnd, UINT(WM_LBUTTONUP), 0, 0)
+        XCTAssertTrue(tapped)
+    }
+
+    func testWin32GeometryReaderExpandsAndUpdatesOnResize() throws {
+        let ctx = testContext()
+        var observedWidths: [Double] = []
+        let geoHwnd = try XCTUnwrap(winRenderView(GeometryReader { proxy in
+            observedWidths.append(proxy.size.width)
+            return Text("W:\(Int(proxy.size.width.rounded()))")
+        }, in: ctx))
+
+        XCTAssertTrue(shouldExpandWidth(geoHwnd))
+        XCTAssertTrue(shouldExpandHeight(geoHwnd))
+        let countBefore = observedWidths.count
+
+        let scale = dpiScaleFactor(for: testWindow)
+        let targetW = Int32((420.0 * scale).rounded())
+        let targetH = Int32((260.0 * scale).rounded())
+        SetWindowPos(geoHwnd, nil, 0, 0, targetW, targetH, UINT(SWP_NOZORDER | SWP_NOMOVE))
+
+        XCTAssertGreaterThan(observedWidths.count, countBefore)
+        XCTAssertEqual(observedWidths.last ?? 0, 420.0, accuracy: 1.0)
+        let child = try XCTUnwrap(GetWindow(geoHwnd, UINT(GW_CHILD)))
+        XCTAssertEqual(windowText(of: child), "W:420")
+    }
+
+    func testWin32CornerRadiusUpdatesRegionOnResize() throws {
+        let ctx = testContext()
+        let rounded = try XCTUnwrap(winRenderView(
+            VStack(spacing: 0) { Color.blue }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .cornerRadius(12),
+            in: ctx
+        ))
+
+        SetWindowPos(rounded, nil, 0, 0, 280, 180, UINT(SWP_NOZORDER | SWP_NOMOVE))
+        var rgnBox = RECT()
+        let rgnType = GetWindowRgnBox(rounded, &rgnBox)
+        XCTAssertNotEqual(rgnType, ERROR)
+        XCTAssertGreaterThanOrEqual(rgnBox.right - rgnBox.left, 270)
+        XCTAssertGreaterThanOrEqual(rgnBox.bottom - rgnBox.top, 170)
+    }
+
+    // MARK: - Lifecycle, Rebuild Resizing, Canvas In-Place, & RunLoop
+
+    func testOnAppearDoesNotRefireOnHostRebuild() throws {
+        var appearCount = 0
+        var triggerTick: (() -> Void)?
+
+        struct AppearRebuildView: View {
+            @State private var tick = 0
+            let onAppearAction: () -> Void
+            let registerTrigger: (@escaping () -> Void) -> Void
+
+            var body: some View {
+                let _ = registerTrigger { tick += 1 }
+                return Text("Tick: \(tick)")
+                    .onAppear {
+                        onAppearAction()
+                    }
+            }
+        }
+
+        let ctx = testContext()
+        let root = try XCTUnwrap(winRenderView(
+            AppearRebuildView(
+                onAppearAction: { appearCount += 1 },
+                registerTrigger: { triggerTick = $0 }
+            ),
+            in: ctx
+        ))
+        let host = try XCTUnwrap(viewHost(for: root))
+
+        var msg = MSG()
+        while PeekMessageW(&msg, nil, 0, 0, UINT(PM_REMOVE)) {
+            if msg.message == WM_SWIFTUI_INVOKE {
+                dispatchInvoke(lParam: msg.lParam)
+            } else {
+                TranslateMessage(&msg)
+                DispatchMessageW(&msg)
+            }
+        }
+        XCTAssertEqual(appearCount, 1, "onAppear should fire once on initial mount")
+
+        triggerTick?()
+        host.rebuild()
+        while PeekMessageW(&msg, nil, 0, 0, UINT(PM_REMOVE)) {
+            if msg.message == WM_SWIFTUI_INVOKE {
+                dispatchInvoke(lParam: msg.lParam)
+            } else {
+                TranslateMessage(&msg)
+                DispatchMessageW(&msg)
+            }
+        }
+        XCTAssertEqual(appearCount, 1, "onAppear must not re-fire on ViewHost rebuild")
+    }
+
+    func testOnDisappearSuppressedOnRebuildAndFiresOnUnmount() throws {
+        var disappearCount = 0
+        var triggerChildTick: (() -> Void)?
+
+        struct ChildAnimView: View {
+            @State private var progress = 0.0
+            let onDisappearAction: () -> Void
+            let registerTick: (@escaping () -> Void) -> Void
+
+            var body: some View {
+                let _ = registerTick { progress += 0.25 }
+                return Text("P: \(Int(progress * 100))")
+                    .onDisappear {
+                        onDisappearAction()
+                    }
+            }
+        }
+
+        struct ParentHostView: View {
+            @State private var showChild = true
+            let onDisappearAction: () -> Void
+            let registerTick: (@escaping () -> Void) -> Void
+            let registerToggle: (@escaping (Bool) -> Void) -> Void
+
+            var body: some View {
+                let _ = registerToggle { showChild = $0 }
+                if showChild {
+                    ChildAnimView(onDisappearAction: onDisappearAction, registerTick: registerTick)
+                } else {
+                    Text("Done")
+                }
+            }
+        }
+
+        var setShowChild: ((Bool) -> Void)?
+        let ctx = testContext()
+        let parentRoot = try XCTUnwrap(winRenderView(
+            ParentHostView(
+                onDisappearAction: { disappearCount += 1 },
+                registerTick: { triggerChildTick = $0 },
+                registerToggle: { setShowChild = $0 }
+            ),
+            in: ctx
+        ))
+        let parentHost = try XCTUnwrap(viewHost(for: parentRoot))
+        let childHost = try XCTUnwrap(findFirstViewHost(in: parentRoot, excluding: parentRoot))
+
+        triggerChildTick?()
+        childHost.rebuild()
+        triggerChildTick?()
+        childHost.rebuild()
+        XCTAssertEqual(disappearCount, 0, "onDisappear must not fire during child ViewHost rebuilds")
+
+        setShowChild?(false)
+        parentHost.rebuild()
+        XCTAssertEqual(disappearCount, 1, "onDisappear should fire once when child is unmounted")
+    }
+
+    func testViewHostRebuildUpdatesContainerSizeAndRelayoutsZStack() throws {
+        var setExpanded: ((Bool) -> Void)?
+
+        struct ExpandingPopupView: View {
+            @State private var expanded = false
+            let registerToggle: (@escaping (Bool) -> Void) -> Void
+
+            var body: some View {
+                let _ = registerToggle { expanded = $0 }
+                if expanded {
+                    Color.blue.frame(width: 400, height: 300)
+                } else {
+                    Color.red.frame(width: 200, height: 150)
+                }
+            }
+        }
+
+        let ctx = testContext()
+        let zstack = try XCTUnwrap(winRenderView(
+            ZStack(alignment: .center) {
+                Color.white.frame(width: 600, height: 500)
+                ExpandingPopupView { setExpanded = $0 }
+            },
+            in: ctx
+        ))
+
+        let host = try XCTUnwrap(findFirstViewHost(in: zstack, excluding: zstack))
+        let scale = dpiScaleFactor(for: testWindow)
+
+        var r1 = RECT()
+        GetWindowRect(host.container, &r1)
+        XCTAssertEqual(Double(r1.right - r1.left), 200.0 * scale, accuracy: 2.0)
+        XCTAssertEqual(Double(r1.bottom - r1.top), 150.0 * scale, accuracy: 2.0)
+
+        setExpanded?(true)
+        host.rebuild()
+
+        var r2 = RECT()
+        GetWindowRect(host.container, &r2)
+        XCTAssertEqual(Double(r2.right - r2.left), 400.0 * scale, accuracy: 2.0,
+                       "Container width should expand to new child size after rebuild")
+        XCTAssertEqual(Double(r2.bottom - r2.top), 300.0 * scale, accuracy: 2.0,
+                       "Container height should expand to new child size after rebuild")
+
+        var zr = RECT()
+        GetWindowRect(zstack, &zr)
+        let centerX = (r2.left + r2.right) / 2
+        let zCenterX = (zr.left + zr.right) / 2
+        XCTAssertLessThanOrEqual(abs(centerX - zCenterX), 2,
+                                 "Parent ZStack should re-center resized child container")
+    }
+
+    func testCanvasInPlaceUpdatePreservesHWND() throws {
+        var triggerTick: (() -> Void)?
+        var disappearCount = 0
+
+        struct AnimatedCanvasView: View {
+            @State private var progress = 0.0
+            let registerTick: (@escaping () -> Void) -> Void
+            let onDisappearAction: () -> Void
+
+            var body: some View {
+                let _ = registerTick { progress += 0.5 }
+                return VStack(spacing: 8) {
+                    Canvas(width: 200, height: 120) { ctx, w, h in
+                        ctx.setColor(r: progress, g: 0.2, b: 0.8)
+                        ctx.rectangle(x: 0, y: 0, width: Double(w), height: Double(h))
+                        ctx.fill()
+                    }
+                    .onTapGesture {}
+                    Text("Anim")
+                }
+                .padding(8)
+                .background(Color.white)
+                .cornerRadius(8)
+                .onAppear {}
+                .onDisappear {
+                    onDisappearAction()
+                }
+            }
+        }
+
+        let ctx = testContext()
+        let root = try XCTUnwrap(winRenderView(
+            AnimatedCanvasView(
+                registerTick: { triggerTick = $0 },
+                onDisappearAction: { disappearCount += 1 }
+            ),
+            in: ctx
+        ))
+        let host = try XCTUnwrap(viewHost(for: root))
+
+        let canvasBefore = try XCTUnwrap(findWindowByClass(in: root, className: "SwiftUID2DSurface"))
+        XCTAssertEqual(hostedNodeKind(of: canvasBefore), .canvas)
+
+        triggerTick?()
+        host.rebuild()
+
+        let canvasAfter = try XCTUnwrap(findWindowByClass(in: root, className: "SwiftUID2DSurface"))
+        XCTAssertEqual(canvasBefore, canvasAfter,
+                       "Canvas HWND should be updated in place rather than destroyed/recreated")
+        XCTAssertEqual(disappearCount, 0)
+    }
+
+    func testWin32RunLoopPumpFiresTimerWithoutCommonModeError() {
+        var fired = false
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.01, repeats: false) { _ in
+            fired = true
+        }
+        defer { timer.invalidate() }
+
+        let deadline = Date().addingTimeInterval(0.5)
+        while !fired && Date() < deadline {
+            win32PumpFoundationRunLoopOnce()
+            let waitMs = win32ComputeRunLoopWaitMs()
+            XCTAssertLessThanOrEqual(waitMs, 16)
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        XCTAssertTrue(fired, "Scheduled Foundation Timer should fire via win32PumpFoundationRunLoopOnce")
+    }
+
+    func testCanvasInPlaceUpdateWithViewModifierPreservesHWND() throws {
+        struct CaptionMod: ViewModifier {
+            func body(content: Content) -> some View {
+                content
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+        }
+
+        var triggerTick: (() -> Void)?
+
+        struct ModifiedCanvasView: View {
+            @State private var progress = 0.0
+            let registerTick: (@escaping () -> Void) -> Void
+
+            var body: some View {
+                let _ = registerTick { progress += 0.5 }
+                return VStack(spacing: 8) {
+                    Canvas(width: 200, height: 120) { ctx, w, h in
+                        ctx.setColor(r: progress, g: 0.4, b: 0.6)
+                        ctx.rectangle(x: 0, y: 0, width: Double(w), height: Double(h))
+                        ctx.fill()
+                    }
+                    Text("Sub")
+                        .modifier(CaptionMod())
+                }
+                .padding(8)
+                .background(Color.white)
+                .cornerRadius(8)
+            }
+        }
+
+        let ctx = testContext()
+        let root = try XCTUnwrap(winRenderView(
+            ModifiedCanvasView(registerTick: { triggerTick = $0 }),
+            in: ctx
+        ))
+        let host = try XCTUnwrap(viewHost(for: root))
+
+        let canvasBefore = try XCTUnwrap(findWindowByClass(in: root, className: "SwiftUID2DSurface"))
+        triggerTick?()
+        host.rebuild()
+        let canvasAfter = try XCTUnwrap(findWindowByClass(in: root, className: "SwiftUID2DSurface"))
+
+        XCTAssertEqual(canvasBefore, canvasAfter,
+                       "Canvas HWND must remain identical when sibling uses ViewModifier/AnyView")
+    }
+
+    func testVStackContainingSingleHStackPreservesHorizontalLayout() throws {
+        let view = VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Text("Left")
+                Button("Right") {}
+            }
+        }
+
+        let ctx = testContext()
+        let root = try XCTUnwrap(winRenderView(view, in: ctx))
+
+        let leftHwnd = try XCTUnwrap(findWindowByClass(in: root, className: "Static"))
+        let rightHwnd = try XCTUnwrap(findWindowByClass(in: root, className: "SwiftUID2DSurface"))
+
+        var leftRect = RECT()
+        var rightRect = RECT()
+        GetWindowRect(leftHwnd, &leftRect)
+        GetWindowRect(rightHwnd, &rightRect)
+
+        XCTAssertGreaterThan(rightRect.left, leftRect.left,
+                             "HStack inside VStack must lay out children horizontally, not stack vertically")
+    }
+
+    func testViewHostMirrorsChildCornerRadiusRegion() throws {
+        struct RoundedHostedView: View {
+            @State private var flag = false
+            var body: some View {
+                VStack {
+                    Text(flag ? "B" : "A")
+                }
+                .frame(width: 120, height: 80)
+                .background(Color.red)
+                .cornerRadius(12)
+            }
+        }
+
+        let ctx = testContext()
+        let root = try XCTUnwrap(winRenderView(RoundedHostedView(), in: ctx))
+        guard let rgn = CreateRectRgn(0, 0, 0, 0) else {
+            XCTFail("CreateRectRgn failed")
+            return
+        }
+        defer { DeleteObject(rgn) }
+
+        let regionType = GetWindowRgn(root, rgn)
+        XCTAssertNotEqual(regionType, 0,
+                          "Win32ViewHost container should mirror its child's rounded window region")
+    }
+
+    func testToggleAndDatePickerAssignGuiFont() throws {
+        let ctx = testContext()
+        let toggleHwnd = try XCTUnwrap(winRenderView(
+            Toggle("Mostrar fechas", isOn: .constant(true)),
+            in: ctx
+        ))
+        let toggleFont = SendMessageW(toggleHwnd, UINT(WM_GETFONT), 0, 0)
+        XCTAssertNotEqual(toggleFont, 0, "Toggle should have an explicit GUI font assigned")
+
+        let pickerHwnd = try XCTUnwrap(winRenderView(
+            DatePicker("Vence", selection: .constant(Date())),
+            in: ctx
+        ))
+        let pickerLabelHwnd = try XCTUnwrap(findWindowByClass(in: pickerHwnd, className: "Static"))
+        let pickerFont = SendMessageW(pickerLabelHwnd, UINT(WM_GETFONT), 0, 0)
+        XCTAssertNotEqual(pickerFont, 0, "DatePicker label Static should have an explicit GUI font assigned")
+    }
+
+    func testTranslucentScrimCompositesUnderlyingZStackContent() throws {
+        let win = CreateWindowExW(
+            0,
+            win32_WC_STATIC(),
+            nil,
+            DWORD(WS_POPUP) | DWORD(WS_CLIPCHILDREN),
+            -2400, -2400, 200, 120,
+            nil, nil, GetModuleHandleW(nil), nil
+        )!
+        defer { DestroyWindow(win) }
+        ShowWindow(win, SW_SHOWNA)
+
+        let ctx = RenderContext(parent: win, hInstance: GetModuleHandleW(nil)!)
+        let view = ZStack(alignment: .center) {
+            HStack(spacing: 0) {
+                Color.green.frame(width: 100, height: 120)
+                Color.blue.frame(width: 100, height: 120)
+            }
+            ZStack(alignment: .center) {
+                VStack(spacing: 0) {
+                    Color.black
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .opacity(0.45)
+
+                Color.white.frame(width: 40, height: 40)
+            }
+            .frame(width: 200, height: 120)
+        }
+        .frame(width: 200, height: 120)
+
+        let root = try XCTUnwrap(winRenderView(view, in: ctx))
+        SetWindowPos(root, nil, 0, 0, 200, 120, UINT(SWP_NOZORDER))
+
+        var msg = MSG()
+        let deadline = Date().addingTimeInterval(0.25)
+        while Date() < deadline {
+            while PeekMessageW(&msg, nil, 0, 0, UINT(PM_REMOVE)) {
+                TranslateMessage(&msg)
+                DispatchMessageW(&msg)
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+
+        RedrawWindow(win, nil, nil, UINT(RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN))
+        let captured = try XCTUnwrap(win32CaptureSubtreeToDIB(
+            below: root, relativeTo: root, width: 200, height: 120, fallbackBG: (0, 0, 0)
+        ))
+        defer { DeleteObject(captured.bitmap) }
+        func sampleRGB(_ x: Int, _ y: Int) -> (r: Int, g: Int, b: Int) {
+            let px = captured.pixels.assumingMemoryBound(to: UInt8.self)
+            let off = (y * 200 + x) * 4
+            return (Int(px[off + 2]), Int(px[off + 1]), Int(px[off]))
+        }
+
+        // Sample left scrim region (x=25, y=60 -> over green) vs right scrim region (x=175, y=60 -> over blue)
+        let leftRGB = sampleRGB(25, 60)
+        let rightRGB = sampleRGB(175, 60)
+        XCTAssertNotEqual(leftRGB.g, rightRGB.g,
+                          "Translucent scrim should composite underlying ZStack colors rather than painting a uniform fill")
+        XCTAssertGreaterThan(leftRGB.g, leftRGB.b, "Left scrim pixel should retain green tint from underlying view")
+        XCTAssertGreaterThan(rightRGB.b, rightRGB.g, "Right scrim pixel should retain blue tint from underlying view")
+    }
+
+    func testTranslucentScrimUpdatesWhenUnderlyingViewRebuildsWithoutHidingSiblings() throws {
+        let win = CreateWindowExW(
+            0, win32_WC_STATIC(), nil,
+            DWORD(WS_POPUP) | DWORD(WS_CLIPCHILDREN),
+            -2400, -2400, 200, 120,
+            nil, nil, GetModuleHandleW(nil), nil
+        )!
+        defer { DestroyWindow(win) }
+        ShowWindow(win, SW_SHOWNA)
+
+        let model = ScrimBgModel()
+        let ctx = RenderContext(parent: win, hInstance: GetModuleHandleW(nil)!)
+        let view = ZStack(alignment: .center) {
+            ScrimBgView(model: model)
+                .frame(width: 200, height: 120)
+            ZStack(alignment: .center) {
+                VStack(spacing: 0) {
+                    Color.black
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .opacity(0.45)
+
+                Color.white.frame(width: 40, height: 40)
+            }
+            .frame(width: 200, height: 120)
+        }
+        .frame(width: 200, height: 120)
+
+        let root = try XCTUnwrap(winRenderView(view, in: ctx))
+        SetWindowPos(root, nil, 0, 0, 200, 120, UINT(SWP_NOZORDER))
+
+        func pumpAndSample(_ x: Int, _ y: Int) -> (r: Int, g: Int, b: Int) {
+            var msg = MSG()
+            let deadline = Date().addingTimeInterval(0.15)
+            while Date() < deadline {
+                while PeekMessageW(&msg, nil, 0, 0, UINT(PM_REMOVE)) {
+                    if msg.message == WM_SWIFTUI_REBUILD {
+                        let ptr = UnsafeMutableRawPointer(bitPattern: Int(msg.lParam))!
+                        let host = Unmanaged<Win32ViewHost>.fromOpaque(ptr).takeRetainedValue()
+                        host.rebuild()
+                        continue
+                    }
+                    TranslateMessage(&msg)
+                    DispatchMessageW(&msg)
+                }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            RedrawWindow(win, nil, nil, UINT(RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN))
+            guard let captured = win32CaptureSubtreeToDIB(
+                below: root, relativeTo: root, width: 200, height: 120, fallbackBG: (0, 0, 0)
+            ) else {
+                XCTFail("win32CaptureSubtreeToDIB returned nil")
+                return (0, 0, 0)
+            }
+            defer { DeleteObject(captured.bitmap) }
+            let px = captured.pixels.assumingMemoryBound(to: UInt8.self)
+            let off = (y * 200 + x) * 4
+            return (Int(px[off + 2]), Int(px[off + 1]), Int(px[off]))
+        }
+
+        let before = pumpAndSample(25, 60)
+        XCTAssertGreaterThan(before.g, before.b,
+                             "Scrim should initially capture green underlying view")
+
+        let genBefore = win32BackdropGeneration
+        model.isBlue = true
+        let after = pumpAndSample(25, 60)
+        XCTAssertGreaterThan(win32BackdropGeneration, genBefore,
+                             "Rebuilding underlying ZStack sibling should bump win32BackdropGeneration")
+        XCTAssertGreaterThan(after.b, after.g,
+                             "Scrim should refresh and capture blue underlying view after rebuild")
+    }
+
+    func testCanvasOverZStackCompositesUnderlyingBackdrop() throws {
+        let win = CreateWindowExW(
+            0, win32_WC_STATIC(), nil,
+            DWORD(WS_POPUP) | DWORD(WS_CLIPCHILDREN),
+            -2400, -2400, 200, 120,
+            nil, nil, GetModuleHandleW(nil), nil
+        )!
+        defer { DestroyWindow(win) }
+        ShowWindow(win, SW_SHOWNA)
+
+        let ctx = RenderContext(parent: win, hInstance: GetModuleHandleW(nil)!)
+        let view = ZStack(alignment: .center) {
+            HStack(spacing: 0) {
+                Color.green.frame(width: 100, height: 120)
+                Color.blue.frame(width: 100, height: 120)
+            }
+            Canvas(width: 200, height: 120) { _, _, _ in
+                // Draw nothing — underlying green/blue must show through.
+            }
+        }
+        .frame(width: 200, height: 120)
+
+        let root = try XCTUnwrap(winRenderView(view, in: ctx))
+        SetWindowPos(root, nil, 0, 0, 200, 120, UINT(SWP_NOZORDER))
+        RedrawWindow(win, nil, nil, UINT(RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN))
+
+        let cap1 = try XCTUnwrap(win32CaptureSubtreeToDIB(
+            below: root, relativeTo: root, width: 200, height: 120, fallbackBG: (0, 0, 0)
+        ))
+        defer { DeleteObject(cap1.bitmap) }
+        let px1 = cap1.pixels.assumingMemoryBound(to: UInt8.self)
+        let leftOff = (60 * 200 + 25) * 4
+        let rightOff = (60 * 200 + 175) * 4
+        XCTAssertGreaterThan(Int(px1[leftOff + 1]), Int(px1[leftOff]),
+                             "Transparent Canvas over ZStack should preserve green on the left")
+        XCTAssertGreaterThan(Int(px1[rightOff]), Int(px1[rightOff + 1]),
+                             "Transparent Canvas over ZStack should preserve blue on the right")
+
+        // A Canvas wrapped in an opaque .background must NOT pierce through to the ZStack sibling.
+        let win2 = CreateWindowExW(
+            0, win32_WC_STATIC(), nil,
+            DWORD(WS_POPUP) | DWORD(WS_CLIPCHILDREN),
+            -2400, -2400, 120, 80,
+            nil, nil, GetModuleHandleW(nil), nil
+        )!
+        defer { DestroyWindow(win2) }
+        ShowWindow(win2, SW_SHOWNA)
+
+        let ctx2 = RenderContext(parent: win2, hInstance: GetModuleHandleW(nil)!)
+        let opaqueView = ZStack(alignment: .center) {
+            Color.blue.frame(width: 120, height: 80)
+            Canvas(width: 80, height: 60) { _, _, _ in }
+                .background(Color.red)
+        }
+        .frame(width: 120, height: 80)
+
+        let root2 = try XCTUnwrap(winRenderView(opaqueView, in: ctx2))
+        SetWindowPos(root2, nil, 0, 0, 120, 80, UINT(SWP_NOZORDER))
+        RedrawWindow(win2, nil, nil, UINT(RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN))
+
+        let cap2 = try XCTUnwrap(win32CaptureSubtreeToDIB(
+            below: root2, relativeTo: root2, width: 120, height: 80, fallbackBG: (0, 0, 0)
+        ))
+        defer { DeleteObject(cap2.bitmap) }
+        let px2 = cap2.pixels.assumingMemoryBound(to: UInt8.self)
+        let centerOff = (40 * 120 + 60) * 4
+        XCTAssertGreaterThan(Int(px2[centerOff + 2]), Int(px2[centerOff]),
+                             "Canvas with opaque .background(Color.red) should clear to red, not pierce through to blue ZStack sibling")
+    }
+
+    func testShapeUsesInheritedBackgroundNotWhite() throws {
+        let win = CreateWindowExW(
+            0, win32_WC_STATIC(), nil,
+            DWORD(WS_POPUP) | DWORD(WS_CLIPCHILDREN),
+            -2400, -2400, 100, 100,
+            nil, nil, GetModuleHandleW(nil), nil
+        )!
+        defer { DestroyWindow(win) }
+        ShowWindow(win, SW_SHOWNA)
+
+        let ctx = RenderContext(parent: win, hInstance: GetModuleHandleW(nil)!)
+        let view = Circle()
+            .fill(Color.blue)
+            .frame(width: 100, height: 100)
+            .background(Color.red)
+
+        let root = try XCTUnwrap(winRenderView(view, in: ctx))
+        SetWindowPos(root, nil, 0, 0, 100, 100, UINT(SWP_NOZORDER))
+        RedrawWindow(win, nil, nil, UINT(RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN))
+
+        let cap = try XCTUnwrap(win32CaptureSubtreeToDIB(
+            below: root, relativeTo: root, width: 100, height: 100, fallbackBG: (0, 0, 0)
+        ))
+        defer { DeleteObject(cap.bitmap) }
+        let px = cap.pixels.assumingMemoryBound(to: UInt8.self)
+        let cornerOff = (2 * 100 + 2) * 4
+        let r = Int(px[cornerOff + 2])
+        let g = Int(px[cornerOff + 1])
+        let b = Int(px[cornerOff])
+        XCTAssertGreaterThan(r, 180, "Shape corner should inherit red background R channel")
+        XCTAssertLessThan(g, 80, "Shape corner should not fall back to white COLOR_WINDOW")
+        XCTAssertLessThan(b, 80, "Shape corner should not fall back to white COLOR_WINDOW")
+    }
+
+    func testDragGestureUpdatesCanvasInPlaceWithoutDestroyingHwnd() throws {
+        let win = CreateWindowExW(
+            0, win32_WC_STATIC(), nil,
+            DWORD(WS_POPUP) | DWORD(WS_CLIPCHILDREN),
+            -2400, -2400, 200, 120,
+            nil, nil, GetModuleHandleW(nil), nil
+        )!
+        defer { DestroyWindow(win) }
+        ShowWindow(win, SW_SHOWNA)
+
+        let ctx = RenderContext(parent: win, hInstance: GetModuleHandleW(nil)!)
+        let root = try XCTUnwrap(winRenderView(LiveDragCanvasTestView(), in: ctx))
+        let host = try XCTUnwrap(viewHost(for: root))
+        let canvasBefore = try XCTUnwrap(findWindowByClass(in: root, className: "SwiftUID2DSurface"))
+
+        let downLP = LPARAM(Int16(10)) | (LPARAM(Int16(10)) << 16)
+        let moveLP = LPARAM(Int16(60)) | (LPARAM(Int16(30)) << 16)
+        SendMessageW(canvasBefore, UINT(WM_LBUTTONDOWN), 0, downLP)
+        SendMessageW(canvasBefore, UINT(WM_MOUSEMOVE), 0, moveLP)
+        host.rebuild()
+
+        let canvasAfter = try XCTUnwrap(findWindowByClass(in: root, className: "SwiftUID2DSurface"))
+        XCTAssertEqual(canvasBefore, canvasAfter,
+                       "DragGesture Canvas update must mutate in-place during drag without destroying the HWND")
+
+        SendMessageW(canvasBefore, UINT(WM_LBUTTONUP), 0, moveLP)
+    }
+
+    func testTextFieldStateUpdateKeepsEditHwndAlive() throws {
+        let ctx = testContext()
+        let root = try XCTUnwrap(winRenderView(LiveTextFieldTestView(), in: ctx))
+        let host = try XCTUnwrap(viewHost(for: root))
+        let editBefore = try XCTUnwrap(findWindowByClass(in: root, className: "Edit"))
+
+        "Hola".withCString(encodedAs: UTF16.self) { ptr in
+            _ = SetWindowTextW(editBefore, ptr)
+        }
+        let ctrlID = GetDlgCtrlID(editBefore)
+        let wParam = WPARAM(UInt32(EN_CHANGE) << 16 | UInt32(ctrlID & 0xFFFF))
+        SendMessageW(editBefore, UINT(WM_COMMAND), wParam, LPARAM(Int(bitPattern: editBefore)))
+        host.rebuild()
+
+        let editAfter = try XCTUnwrap(findWindowByClass(in: root, className: "Edit"))
+        XCTAssertEqual(editBefore, editAfter,
+                       "Editing a TextField backed by @State should update in-place without destroying the Edit HWND")
+        XCTAssertEqual(windowText(of: editAfter), "Hola")
+    }
+
+    func testScrollViewPreservesScrollPositionAcrossHostRebuild() throws {
+        let ctx = testContext()
+        let root = try XCTUnwrap(winRenderView(ScrollPreservationTestView(), in: ctx))
+        let host = try XCTUnwrap(viewHost(for: root))
+        SetWindowPos(root, nil, 0, 0, 220, 120, UINT(SWP_NOZORDER))
+
+        let scrollBefore = try XCTUnwrap(findWindowByClass(in: root, className: "SwiftUIScrollView"))
+        let thumbWParam = WPARAM((UInt32(50) << 16) | UInt32(SB_THUMBTRACK))
+        SendMessageW(scrollBefore, UINT(WM_VSCROLL), thumbWParam, 0)
+        let savedBefore = saveScrollStates(in: root)
+        XCTAssertEqual(savedBefore.first, 50)
+
+        // Force a structural rebuild via host
+        host.rebuild()
+        let savedAfter = saveScrollStates(in: root)
+        XCTAssertEqual(savedAfter.first, 50,
+                       "ScrollView scrollY should be preserved across ViewHost rebuild")
+    }
+
+    func testCornerRadiusClippedPreservesRoundedRegionOnResize() throws {
+        let ctx = testContext()
+        let view = Color.red
+            .frame(width: 120, height: 80)
+            .cornerRadius(12)
+            .clipped()
+
+        let hwnd = try XCTUnwrap(winRenderView(view, in: ctx))
+        SetWindowPos(hwnd, nil, 0, 0, 180, 100, UINT(SWP_NOZORDER | SWP_NOMOVE))
+
+        let rgn = CreateRectRgn(0, 0, 0, 0)!
+        defer { DeleteObject(rgn) }
+        XCTAssertNotEqual(GetWindowRgn(hwnd, rgn), 0)
+        XCTAssertFalse(PtInRegion(rgn, 0, 0),
+                       "Corner (0,0) should remain clipped out after resize when .cornerRadius is combined with .clipped")
+        XCTAssertTrue(PtInRegion(rgn, 90, 50),
+                      "Center pixel should remain inside rounded region after resize")
+    }
+
+    func testOverlayRepositionsOnResizeAndPropagatesFilledShapeColor() throws {
+        let ctx = testContext()
+        let view = SwiftOpenUI.Rectangle()
+            .fill(Color.green)
+            .frame(width: 80, height: 120)
+            .overlay(Text("Hi"), alignment: .center)
+
+        let container = try XCTUnwrap(winRenderView(view, in: ctx))
+        SetWindowPos(container, nil, 0, 0, 200, 160, UINT(SWP_NOZORDER | SWP_NOMOVE))
+
+        let label = try XCTUnwrap(findWindowByClass(in: container, className: "Static"))
+        var containerRect = RECT()
+        GetClientRect(container, &containerRect)
+        var labelRect = RECT()
+        GetWindowRect(label, &labelRect)
+        var tl = POINT(x: labelRect.left, y: labelRect.top)
+        var br = POINT(x: labelRect.right, y: labelRect.bottom)
+        ScreenToClient(container, &tl)
+        ScreenToClient(container, &br)
+        let labelCenterX = (tl.x + br.x) / 2
+        let labelCenterY = (tl.y + br.y) / 2
+        XCTAssertLessThanOrEqual(abs(labelCenterX - 100), 2, "Overlay child should re-center horizontally on resize")
+        XCTAssertLessThanOrEqual(abs(labelCenterY - 80), 2, "Overlay child should re-center vertically on resize")
+
+        let screenDC = GetDC(nil)!
+        defer { ReleaseDC(nil, screenDC) }
+        let brushResult = SendMessageW(container, UINT(WM_CTLCOLORSTATIC),
+                                       WPARAM(UInt(bitPattern: screenDC)), LPARAM(Int(bitPattern: label)))
+        if let brush = HBRUSH(bitPattern: Int(brushResult)) {
+            var lb = LOGBRUSH()
+            GetObjectW(brush, Int32(MemoryLayout<LOGBRUSH>.size), &lb)
+            XCTAssertGreaterThan(Int(win32_GetGValue(lb.lbColor)), Int(win32_GetRValue(lb.lbColor)),
+                                 "Overlay over FilledShape should propagate the solid fill color to WM_CTLCOLORSTATIC")
+        } else {
+            XCTFail("Expected Overlay container to return a valid brush for FilledShape content")
+        }
+    }
+
+    func testTapGestureIgnoresDragAwayRelease() throws {
+        let ctx = testContext()
+        var tapCount = 0
+        let view = Text("Tap")
+            .frame(width: 100, height: 40)
+            .onTapGesture { tapCount += 1 }
+
+        let hwnd = try XCTUnwrap(winRenderView(view, in: ctx))
+        let staticHwnd = try XCTUnwrap(findWindowByClass(in: hwnd, className: "Static"))
+
+        let downLP = LPARAM(Int16(10)) | (LPARAM(Int16(10)) << 16)
+        let dragAwayLP = LPARAM(Int16(80)) | (LPARAM(Int16(10)) << 16)
+        SendMessageW(staticHwnd, UINT(WM_LBUTTONDOWN), 0, downLP)
+        SendMessageW(staticHwnd, UINT(WM_LBUTTONUP), 0, dragAwayLP)
+        XCTAssertEqual(tapCount, 0, "TapGesture must ignore release after dragging past drag threshold")
+
+        SendMessageW(staticHwnd, UINT(WM_LBUTTONDOWN), 0, downLP)
+        SendMessageW(staticHwnd, UINT(WM_LBUTTONUP), 0, downLP)
+        XCTAssertEqual(tapCount, 1, "TapGesture should fire on in-place click release")
+    }
+
+    func testBookAppSFSymbolsAreMapped() throws {
+        let ctx = testContext()
+        for sf in ["book.closed", "chart.bar", "chart.bar.fill", "gearshape", "pencil", "plus.circle.fill"] {
+            let hwnd = try XCTUnwrap(winRenderView(Image(systemName: sf), in: ctx))
+            let text = windowText(of: hwnd)
+            // Missing SF symbols render a fallback "[name]" text label or the U+E8FD help_outline glyph.
+            XCTAssertFalse(text.hasPrefix("["), "SF symbol '\(sf)' should map to a Material glyph, not fallback text '\(text)'")
+            XCTAssertNotEqual(text, "\u{E8FD}", "SF symbol '\(sf)' should map to a real glyph, not help_outline placeholder")
+        }
+    }
+
+    func testEraseWithInheritedBackgroundSkipsZStackHollowBrush() throws {
+        let ctx = testContext()
+        // Outer red background -> ZStack (returns HOLLOW_BRUSH for WM_CTLCOLORSTATIC) -> inner VStack.
+        // Calling WM_ERASEBKGND on the inner VStack must NOT no-op with HOLLOW_BRUSH; it must
+        // walk past the ZStack and fill with the outer red brush.
+        let view = ZStack {
+            VStack {
+                Text("Inside ZStack")
+            }
+            .frame(width: 80, height: 60)
+        }
+        .frame(width: 100, height: 80)
+        .background(Color.red)
+
+        let root = try XCTUnwrap(winRenderView(view, in: ctx))
+        func findKind(_ hwnd: HWND, _ target: Win32HostedNodeKind) -> HWND? {
+            if hostedNodeKind(of: hwnd) == target { return hwnd }
+            var child = GetWindow(hwnd, UINT(GW_CHILD))
+            while let c = child {
+                if let found = findKind(c, target) { return found }
+                child = GetWindow(c, UINT(GW_HWNDNEXT))
+            }
+            return nil
+        }
+        let zStack = try XCTUnwrap(findKind(root, .zStack))
+        let vStack = try XCTUnwrap(findKind(zStack, .vStack))
+
+        let screenDC = GetDC(nil)!
+        defer { ReleaseDC(nil, screenDC) }
+        let memDC = CreateCompatibleDC(screenDC)!
+        defer { DeleteDC(memDC) }
+        let bmp = CreateCompatibleBitmap(screenDC, 100, 80)!
+        defer { DeleteObject(bmp) }
+        let oldBmp = SelectObject(memDC, bmp)
+        defer { SelectObject(memDC, oldBmp) }
+
+        // Pre-fill with blue so a HOLLOW_BRUSH no-op would leave blue behind.
+        var full = RECT(left: 0, top: 0, right: 100, bottom: 80)
+        let blueBrush = CreateSolidBrush(win32_RGB(0, 0, 255))!
+        FillRect(memDC, &full, blueBrush)
+        DeleteObject(blueBrush)
+
+        _ = SendMessageW(vStack, UINT(WM_ERASEBKGND), WPARAM(UInt(bitPattern: memDC)), 0)
+        let px = GetPixel(memDC, 10, 10)
+        XCTAssertGreaterThan(Int(win32_GetRValue(px)), 180,
+                             "eraseWithInheritedBackground must skip ZStack HOLLOW_BRUSH and fill with outer red background")
+        XCTAssertLessThan(Int(win32_GetBValue(px)), 80,
+                          "eraseWithInheritedBackground must not leave stale blue pixels behind")
+    }
+
+    func testHStackWithFixedHeightSiblingsAndVerticalGutterDoesNotExpandHeight() throws {
+        var triggerRebuild: (() -> Void)?
+
+        struct SpreadPopupView: View {
+            @State private var tick = 0
+            let registerRebuild: (@escaping () -> Void) -> Void
+
+            var body: some View {
+                let _ = registerRebuild { tick += 1 }
+                Group {
+                    HStack(alignment: .top, spacing: 0) {
+                        Color.white.frame(width: 120, height: 200)
+                        VStack(spacing: 0) {
+                            Color.blue.frame(width: 8, height: 20)
+                            Spacer(minLength: 0)
+                        }
+                        .frame(width: 10)
+                        .frame(maxHeight: .infinity)
+                        Color.white.frame(width: 120, height: 200)
+                    }
+                    .padding(8)
+                    .background(tick.isMultiple(of: 2) ? Color.red : Color.orange)
+                    .cornerRadius(12)
+                }
+            }
+        }
+
+        let ctx = testContext()
+        let zstack = try XCTUnwrap(winRenderView(
+            ZStack(alignment: .center) {
+                Color.gray.frame(width: 600, height: 500)
+                SpreadPopupView { triggerRebuild = $0 }
+            },
+            in: ctx
+        ))
+
+        let host = try XCTUnwrap(findFirstViewHost(in: zstack, excluding: zstack))
+        let scale = dpiScaleFactor(for: testWindow)
+
+        func assertSpreadGeometry(_ context: String) {
+            XCTAssertFalse(shouldExpandHeight(host.container),
+                           "HStack with fixed-height siblings and a narrow vertical gutter must not expand vertically (\(context))")
+            var r = RECT()
+            GetWindowRect(host.container, &r)
+            XCTAssertEqual(Double(r.bottom - r.top), 216.0 * scale, accuracy: 2.0,
+                           "Book spread height should remain wrapped around its pages (\(context))")
+            var zr = RECT()
+            GetWindowRect(zstack, &zr)
+            let centerY = (r.top + r.bottom) / 2
+            let zCenterY = (zr.top + zr.bottom) / 2
+            XCTAssertLessThanOrEqual(abs(centerY - zCenterY), 2,
+                                     "Book spread should stay vertically centered in ZStack (\(context))")
+        }
+
+        assertSpreadGeometry("initial")
+        triggerRebuild?()
+        host.rebuild()
+        assertSpreadGeometry("after rebuild")
+    }
+
+    func testViewHostMirroredRegionUpdatesWhenChildResizes() throws {
+        var setExpanded: ((Bool) -> Void)?
+
+        struct ResizingRoundedCardView: View {
+            @State private var expanded = false
+            let registerToggle: (@escaping (Bool) -> Void) -> Void
+
+            var body: some View {
+                let _ = registerToggle { expanded = $0 }
+                Group {
+                    VStack {
+                        Text("Hi")
+                    }
+                    .frame(width: expanded ? 320 : 160, height: expanded ? 220 : 100)
+                    .background(Color.red)
+                    .cornerRadius(12)
+                }
+            }
+        }
+
+        let ctx = testContext()
+        let zstack = try XCTUnwrap(winRenderView(
+            ZStack(alignment: .center) {
+                Color.white.frame(width: 600, height: 500)
+                ResizingRoundedCardView { setExpanded = $0 }
+            },
+            in: ctx
+        ))
+
+        let host = try XCTUnwrap(findFirstViewHost(in: zstack, excluding: zstack))
+        let scale = dpiScaleFactor(for: testWindow)
+
+        guard let rgn1 = CreateRectRgn(0, 0, 0, 0) else {
+            XCTFail("CreateRectRgn failed")
+            return
+        }
+        defer { DeleteObject(rgn1) }
+        XCTAssertNotEqual(GetWindowRgn(host.container, rgn1), 0)
+        var box1 = RECT()
+        _ = GetRgnBox(rgn1, &box1)
+        XCTAssertEqual(Double(box1.right - box1.left), 160.0 * scale, accuracy: 3.0)
+        XCTAssertEqual(Double(box1.bottom - box1.top), 100.0 * scale, accuracy: 3.0)
+
+        setExpanded?(true)
+        host.rebuild()
+
+        guard let rgn2 = CreateRectRgn(0, 0, 0, 0) else {
+            XCTFail("CreateRectRgn failed")
+            return
+        }
+        defer { DeleteObject(rgn2) }
+        XCTAssertNotEqual(GetWindowRgn(host.container, rgn2), 0)
+        var box2 = RECT()
+        _ = GetRgnBox(rgn2, &box2)
+        XCTAssertEqual(Double(box2.right - box2.left), 320.0 * scale, accuracy: 3.0,
+                       "Mirrored corner-radius region width should grow with child")
+        XCTAssertEqual(Double(box2.bottom - box2.top), 220.0 * scale, accuracy: 3.0,
+                       "Mirrored corner-radius region height should grow with child")
+    }
+
+    func testViewHostRebuildRepaintsParentWhenContainerShrinks() throws {
+        var shrink: (() -> Void)?
+
+        struct ShrinkingCardView: View {
+            @State private var isSmall = false
+            let registerShrink: (@escaping () -> Void) -> Void
+
+            var body: some View {
+                let _ = registerShrink { isSmall = true }
+                if isSmall {
+                    Color.blue.frame(width: 100, height: 80)
+                } else {
+                    Color.red.frame(width: 220, height: 180)
+                }
+            }
+        }
+
+        let win = CreateWindowExW(
+            0,
+            win32_WC_STATIC(),
+            nil,
+            DWORD(WS_POPUP) | DWORD(WS_CLIPCHILDREN),
+            -2400, -2400, 320, 240,
+            nil, nil, GetModuleHandleW(nil), nil
+        )!
+        defer { DestroyWindow(win) }
+
+        let ctx = RenderContext(parent: win, hInstance: GetModuleHandleW(nil)!)
+        let zstack = try XCTUnwrap(winRenderView(
+            ZStack(alignment: .center) {
+                Color.green.frame(width: 320, height: 240)
+                ShrinkingCardView { shrink = $0 }
+            },
+            in: ctx
+        ))
+        SetWindowPos(zstack, nil, 0, 0, 320, 240, UINT(SWP_NOZORDER))
+        ShowWindow(win, SW_SHOWNOACTIVATE)
+        UpdateWindow(win)
+
+        let host = try XCTUnwrap(findFirstViewHost(in: zstack, excluding: zstack))
+        shrink?()
+        host.rebuild()
+
+        guard let captured = win32CaptureSubtreeToDIB(
+            below: zstack,
+            relativeTo: zstack,
+            width: 320,
+            height: 240,
+            fallbackBG: (r: 1, g: 1, b: 1)
+        ) else {
+            XCTFail("win32CaptureSubtreeToDIB failed")
+            return
+        }
+        defer { DeleteObject(captured.bitmap) }
+
+        let pixels = captured.pixels.assumingMemoryBound(to: UInt8.self)
+        let idx = (50 * 320 + 80) * 4 // inside old 220x180 rect, outside new 100x80 rect
+        let b = Int(pixels[idx + 0])
+        let g = Int(pixels[idx + 1])
+        let r = Int(pixels[idx + 2])
+        XCTAssertGreaterThan(g, 160, "Uncovered parent area should repaint to green after shrink")
+        XCTAssertLessThan(r, 80, "Old red card pixels must not remain after shrink")
+        XCTAssertLessThan(b, 80, "Uncovered pixel should not be blue")
+    }
+
+    func testShadowViewRespectsChildCornerRadius() throws {
+        let win = CreateWindowExW(
+            0,
+            win32_WC_STATIC(),
+            nil,
+            DWORD(WS_POPUP) | DWORD(WS_CLIPCHILDREN),
+            -2400, -2400, 120, 120,
+            nil, nil, GetModuleHandleW(nil), nil
+        )!
+        defer { DestroyWindow(win) }
+        ShowWindow(win, SW_SHOWNA)
+
+        let ctx = RenderContext(parent: win, hInstance: GetModuleHandleW(nil)!)
+        let zstack = try XCTUnwrap(winRenderView(
+            ZStack(alignment: .center) {
+                Color.white.frame(width: 120, height: 120)
+                Color.blue.frame(width: 60, height: 60).cornerRadius(16).shadow(radius: 2, y: 1)
+            },
+            in: ctx
+        ))
+        SetWindowPos(zstack, nil, 0, 0, 120, 120, UINT(SWP_NOZORDER))
+        UpdateWindow(win)
+
+        guard let captured = win32CaptureSubtreeToDIB(
+            below: zstack,
+            relativeTo: zstack,
+            width: 120,
+            height: 120,
+            fallbackBG: (r: 1, g: 1, b: 1)
+        ) else {
+            XCTFail("win32CaptureSubtreeToDIB failed")
+            return
+        }
+        defer { DeleteObject(captured.bitmap) }
+
+        let pixels = captured.pixels.assumingMemoryBound(to: UInt8.self)
+        let idx = (31 * 120 + 31) * 4 // outer corner of 60x60 box, outside 16px rounded arc
+        let b = Int(pixels[idx + 0])
+        let g = Int(pixels[idx + 1])
+        let r = Int(pixels[idx + 2])
+        XCTAssertGreaterThan(r, 230, "Rounded shadow corner should remain white, not square gray (r=\(r), g=\(g), b=\(b))")
+        XCTAssertGreaterThan(g, 230, "Rounded shadow corner should remain white, not square gray (r=\(r), g=\(g), b=\(b))")
+        XCTAssertGreaterThan(b, 230, "Rounded shadow corner should remain white, not square gray (r=\(r), g=\(g), b=\(b))")
+    }
+
+    func testVStackAndTextOverTranslucentScrimCompositeDarkBackdrop() throws {
+        let win = CreateWindowExW(
+            0,
+            win32_WC_STATIC(),
+            nil,
+            DWORD(WS_POPUP) | DWORD(WS_CLIPCHILDREN),
+            -2400, -2400, 240, 140,
+            nil, nil, GetModuleHandleW(nil), nil
+        )!
+        defer { DestroyWindow(win) }
+        ShowWindow(win, SW_SHOWNA)
+
+        let ctx = RenderContext(parent: win, hInstance: GetModuleHandleW(nil)!)
+        let zstack = try XCTUnwrap(winRenderView(
+            ZStack(alignment: .center) {
+                Color.green.frame(width: 240, height: 140)
+                ZStack(alignment: .center) {
+                    VStack(spacing: 0) { Color.black }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .opacity(0.6)
+                    VStack(spacing: 8) {
+                        Text("Abriendo…")
+                            .foregroundColor(.white)
+                    }
+                    .frame(width: 180, height: 40)
+                }
+                .frame(width: 240, height: 140)
+            },
+            in: ctx
+        ))
+        SetWindowPos(zstack, nil, 0, 0, 240, 140, UINT(SWP_NOZORDER))
+        UpdateWindow(win)
+
+        guard let captured = win32CaptureSubtreeToDIB(
+            below: zstack,
+            relativeTo: zstack,
+            width: 240,
+            height: 140,
+            fallbackBG: (r: 1, g: 1, b: 1)
+        ) else {
+            XCTFail("win32CaptureSubtreeToDIB failed")
+            return
+        }
+        defer { DeleteObject(captured.bitmap) }
+
+        let pixels = captured.pixels.assumingMemoryBound(to: UInt8.self)
+        let idx = (70 * 240 + 50) * 4 // inside VStack margin over dark green scrim
+        let b = Int(pixels[idx + 0])
+        let g = Int(pixels[idx + 1])
+        let r = Int(pixels[idx + 2])
+        XCTAssertLessThan(r, 60, "VStack over scrim must not paint solid white (r=\(r), g=\(g), b=\(b))")
+        XCTAssertGreaterThan(g, r + 40, "VStack over scrim should show darkened green backdrop (r=\(r), g=\(g), b=\(b))")
+    }
+
+    func testTextOverTranslucentScrimNeverPaintsWhiteAfterFontAndTextUpdate() throws {
+        let win = CreateWindowExW(
+            0,
+            win32_WC_STATIC(),
+            nil,
+            DWORD(WS_POPUP) | DWORD(WS_CLIPCHILDREN),
+            -2400, -2400, 240, 140,
+            nil, nil, GetModuleHandleW(nil), nil
+        )!
+        defer { DestroyWindow(win) }
+        ShowWindow(win, SW_SHOWNA)
+
+        let ctx = RenderContext(parent: win, hInstance: GetModuleHandleW(nil)!)
+        let zstack = try XCTUnwrap(winRenderView(
+            ZStack(alignment: .center) {
+                Color.green.frame(width: 240, height: 140)
+                ZStack(alignment: .center) {
+                    VStack(spacing: 0) { Color.black }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .opacity(0.6)
+                    VStack(spacing: 8) {
+                        Text("Abriendo…")
+                            .foregroundColor(.white)
+                    }
+                    .frame(width: 180, height: 40)
+                }
+                .frame(width: 240, height: 140)
+            },
+            in: ctx
+        ))
+        SetWindowPos(zstack, nil, 0, 0, 240, 140, UINT(SWP_NOZORDER))
+        UpdateWindow(win)
+
+        let label = try XCTUnwrap(findWindowByClass(in: zstack, className: "Static"))
+        let font = "Segoe UI".withCString(encodedAs: UTF16.self) { ptr in
+            CreateFontW(-12, 0, 0, 0, FW_REGULAR, 0, 0, 0,
+                        DWORD(DEFAULT_CHARSET), DWORD(OUT_DEFAULT_PRECIS),
+                        DWORD(CLIP_DEFAULT_PRECIS), DWORD(CLEARTYPE_QUALITY),
+                        DWORD(DEFAULT_PITCH) | DWORD(FF_DONTCARE), ptr)
+        }
+        defer { if let font { DeleteObject(font) } }
+        if let font {
+            SendMessageW(label, UINT(WM_SETFONT), WPARAM(UInt(bitPattern: font)), 1)
+        }
+        "Abriendo libro…".withCString(encodedAs: UTF16.self) { ptr in
+            _ = SetWindowTextW(label, ptr)
+        }
+        UpdateWindow(win)
+
+        var labelRect = RECT()
+        GetClientRect(label, &labelRect)
+        let lw = labelRect.right - labelRect.left
+        let lh = labelRect.bottom - labelRect.top
+        XCTAssertGreaterThan(lw, 2)
+        XCTAssertGreaterThan(lh, 2)
+
+        guard let captured = win32CaptureSubtreeToDIB(
+            below: zstack,
+            relativeTo: label,
+            width: lw,
+            height: lh,
+            fallbackBG: (r: 1, g: 1, b: 1)
+        ) else {
+            XCTFail("win32CaptureSubtreeToDIB failed")
+            return
+        }
+        defer { DeleteObject(captured.bitmap) }
+
+        let pixels = captured.pixels.assumingMemoryBound(to: UInt8.self)
+        let idx = (1 * Int(lw) + (Int(lw) - 1)) * 4 // top-right corner pixel inside Static bounds
+        let b = Int(pixels[idx + 0])
+        let g = Int(pixels[idx + 1])
+        let r = Int(pixels[idx + 2])
+        XCTAssertLessThan(r, 60, "Static text background over scrim must not flash white after WM_SETFONT/WM_SETTEXT (r=\(r), g=\(g), b=\(b))")
+        XCTAssertGreaterThan(g, r + 40, "Static text background over scrim should composite darkened green (r=\(r), g=\(g), b=\(b))")
+    }
+
+    func testCompositedWindowPaintsD2DButtonShapeAndCanvas() throws {
+        registerStackClassIfNeeded(hInstance: GetModuleHandleW(nil)!)
+        let win = try XCTUnwrap(
+            CreateWindowExW(
+                DWORD(WS_EX_COMPOSITED),
+                stackContainerClassName,
+                nil,
+                DWORD(WS_POPUP) | DWORD(WS_CLIPCHILDREN),
+                -2400, -2400, 240, 180,
+                nil, nil, GetModuleHandleW(nil), nil
+            ),
+            "CreateWindowExW(WS_EX_COMPOSITED) failed with error \(GetLastError())"
+        )
+        defer { DestroyWindow(win) }
+
+        let ctx = RenderContext(parent: win, hInstance: GetModuleHandleW(nil)!)
+        let root = try XCTUnwrap(winRenderView(
+            VStack(spacing: 8) {
+                Button("OK") {}
+                    .buttonStyle(.borderedProminent)
+                Rectangle()
+                    .fill(Color.red)
+                    .frame(width: 80, height: 24)
+                Canvas(width: 60, height: 40) { c, w, h in
+                    c.setColor(r: 0, g: 0, b: 1, a: 1)
+                    c.rectangle(x: 0, y: 0, width: Double(w), height: Double(h))
+                    c.fill()
+                }
+            }
+            .frame(width: 240, height: 180),
+            in: ctx
+        ))
+        SetWindowPos(root, nil, 0, 0, 240, 180, UINT(SWP_NOZORDER))
+        ShowWindow(win, SW_SHOWNA)
+        UpdateWindow(win)
+
+        guard let captured = win32CaptureSubtreeToDIB(
+            below: root,
+            relativeTo: root,
+            width: 240,
+            height: 180,
+            fallbackBG: (r: 1, g: 1, b: 1)
+        ) else {
+            XCTFail("win32CaptureSubtreeToDIB failed")
+            return
+        }
+        defer { DeleteObject(captured.bitmap) }
+
+        let pixels = captured.pixels.assumingMemoryBound(to: UInt8.self)
+        var sawRed = false
+        var sawBlue = false
+        for i in stride(from: 0, to: 240 * 180 * 4, by: 4) {
+            let b = Int(pixels[i + 0])
+            let g = Int(pixels[i + 1])
+            let r = Int(pixels[i + 2])
+            if r > 200 && g < 60 && b < 60 { sawRed = true }
+            if b > 200 && r < 60 && g < 60 { sawBlue = true }
+            if sawRed && sawBlue { break }
+        }
+        XCTAssertTrue(sawRed, "Composited window must paint red Shape via renderToDC")
+        XCTAssertTrue(sawBlue, "Composited window must paint blue Canvas via renderToDC")
+    }
+}
+
+private struct LiveDragCanvasTestView: View {
+    @State private var dragX: Double = 0
+
+    var body: some View {
+        Canvas(width: 200, height: 120) { ctx, _, _ in
+            ctx.setColor(r: 1, g: 0, b: 0, a: 1)
+            ctx.rectangle(x: dragX, y: 10, width: 20, height: 20)
+            ctx.fill()
+        }
+        .onDrag(minimumDistance: 2, onChanged: { value in
+            dragX = value.translation.width
+        })
+    }
+}
+
+private struct LiveTextFieldTestView: View {
+    @State private var text: String = ""
+
+    var body: some View {
+        TextField("Nombre", text: $text)
+    }
+}
+
+private struct ScrollPreservationTestView: View {
+    @State private var tick: Int = 0
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 4) {
+                ForEach(0..<30, id: \.self) { i in
+                    Text("Fila \(i) (\(tick))")
+                }
+            }
+        }
+    }
+}
+
+@Observable
+private final class ScrimBgModel {
+    var isBlue = false
+}
+
+private struct ScrimBgView: View {
+    let model: ScrimBgModel
+    var body: some View {
+        (model.isBlue ? Color.blue : Color.green)
+            .frame(width: 200, height: 120)
+    }
 }
 
 @Observable

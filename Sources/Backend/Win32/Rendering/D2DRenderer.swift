@@ -10,6 +10,14 @@ public class D2DRenderer {
     var d2dFactory: D2DFactory? { factory }
     private var factory: D2DFactory?
     private var dwriteFactory: DWriteFactory?
+    private var dcRenderTarget: D2DRenderTarget?
+    private var dcBrush: D2DBrush?
+    private var scratchDC: HDC?
+    private var scratchBmp: HBITMAP?
+    private var scratchOldBmp: HGDIOBJ?
+    private var scratchW: Int32 = 0
+    private var scratchH: Int32 = 0
+    private var scratchInUse = false
 
     /// Cached text formats keyed by (fontSize, bold, italic).
     private var textFormatCache: [TextFormatKey: DWriteTextFormat] = [:]
@@ -29,6 +37,21 @@ public class D2DRenderer {
     }
 
     deinit {
+        if let b = dcBrush {
+            d2d1_SolidColorBrush_Release(b)
+        }
+        if let rt = dcRenderTarget {
+            d2d1_DCRenderTarget_Release(rt)
+        }
+        if let dc = scratchDC {
+            if let old = scratchOldBmp {
+                SelectObject(dc, old)
+            }
+            if let bmp = scratchBmp {
+                DeleteObject(bmp)
+            }
+            DeleteDC(dc)
+        }
         for fmt in textFormatCache.values {
             dwrite_TextFormat_Release(fmt)
         }
@@ -72,6 +95,165 @@ public class D2DRenderer {
     /// Release a brush.
     public func releaseBrush(_ brush: D2DBrush) {
         d2d1_SolidColorBrush_Release(brush)
+    }
+
+    /// Render Direct2D content into an arbitrary GDI HDC via a scratch 32-bit
+    /// top-down DIB and ID2D1DCRenderTarget, then BitBlt to `targetDC`.
+    /// Using BitBlt respects `targetDC`'s viewport origin and clip region.
+    @discardableResult
+    public func renderToDC(
+        _ targetDC: HDC,
+        width: Int32,
+        height: Int32,
+        preserveDestination: Bool = false,
+        backdropBitmap: HBITMAP? = nil,
+        draw: (D2DRenderTarget, D2DBrush) -> Void
+    ) -> Bool {
+        guard width > 0, height > 0, let f = factory else { return false }
+
+        let activeScratchDC: HDC
+        let localDC: HDC?
+        let localBmp: HBITMAP?
+        let localOldBmp: HGDIOBJ?
+
+        if !scratchInUse {
+            if scratchDC == nil || width > scratchW || height > scratchH {
+                let newW = max(width, scratchW)
+                let newH = max(height, scratchH)
+                if let existingDC = scratchDC {
+                    if let old = scratchOldBmp { SelectObject(existingDC, old) }
+                    if let bmp = scratchBmp { DeleteObject(bmp) }
+                    DeleteDC(existingDC)
+                    scratchDC = nil
+                    scratchBmp = nil
+                    scratchOldBmp = nil
+                    scratchW = 0
+                    scratchH = 0
+                }
+                var bmi = BITMAPINFO()
+                bmi.bmiHeader.biSize = DWORD(MemoryLayout<BITMAPINFOHEADER>.size)
+                bmi.bmiHeader.biWidth = LONG(newW)
+                bmi.bmiHeader.biHeight = -LONG(newH) // top-down
+                bmi.bmiHeader.biPlanes = 1
+                bmi.bmiHeader.biBitCount = 32
+                bmi.bmiHeader.biCompression = DWORD(BI_RGB)
+
+                guard let newDC = CreateCompatibleDC(targetDC) else { return false }
+                var ppvBits: UnsafeMutableRawPointer?
+                guard let newBmp = CreateDIBSection(newDC, &bmi, UINT(DIB_RGB_COLORS), &ppvBits, nil, 0) else {
+                    DeleteDC(newDC)
+                    return false
+                }
+                scratchOldBmp = SelectObject(newDC, newBmp)
+                scratchDC = newDC
+                scratchBmp = newBmp
+                scratchW = newW
+                scratchH = newH
+            }
+            guard let reusableDC = scratchDC else { return false }
+            activeScratchDC = reusableDC
+            localDC = nil
+            localBmp = nil
+            localOldBmp = nil
+            scratchInUse = true
+        } else {
+            var bmi = BITMAPINFO()
+            bmi.bmiHeader.biSize = DWORD(MemoryLayout<BITMAPINFOHEADER>.size)
+            bmi.bmiHeader.biWidth = LONG(width)
+            bmi.bmiHeader.biHeight = -LONG(height) // top-down
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
+            bmi.bmiHeader.biCompression = DWORD(BI_RGB)
+
+            guard let dc = CreateCompatibleDC(targetDC) else { return false }
+            var ppvBits: UnsafeMutableRawPointer?
+            guard let bmp = CreateDIBSection(dc, &bmi, UINT(DIB_RGB_COLORS), &ppvBits, nil, 0) else {
+                DeleteDC(dc)
+                return false
+            }
+            localOldBmp = SelectObject(dc, bmp)
+            localDC = dc
+            localBmp = bmp
+            activeScratchDC = dc
+        }
+
+        defer {
+            if let dc = localDC {
+                if let old = localOldBmp { SelectObject(dc, old) }
+                if let bmp = localBmp { DeleteObject(bmp) }
+                DeleteDC(dc)
+            } else {
+                scratchInUse = false
+            }
+        }
+
+        if let backdropBitmap, let bgDC = CreateCompatibleDC(targetDC) {
+            let oldBg = SelectObject(bgDC, backdropBitmap)
+            BitBlt(activeScratchDC, 0, 0, width, height, bgDC, 0, 0, DWORD(SRCCOPY))
+            SelectObject(bgDC, oldBg)
+            DeleteDC(bgDC)
+        } else if preserveDestination {
+            BitBlt(activeScratchDC, 0, 0, width, height, targetDC, 0, 0, DWORD(SRCCOPY))
+        }
+
+        if dcRenderTarget == nil {
+            var rt: D2DRenderTarget?
+            if d2d1_Factory_CreateDCRenderTarget(f, &rt) >= 0, let rt {
+                dcRenderTarget = rt
+                dcBrush = createBrush(rt, r: 0, g: 0, b: 0)
+            }
+        }
+        guard let rt = dcRenderTarget, let brush = dcBrush else { return false }
+
+        var subRect = RECT(left: 0, top: 0, right: width, bottom: height)
+        guard d2d1_DCRenderTarget_BindDC(rt, activeScratchDC, &subRect) >= 0 else {
+            releaseBrush(brush)
+            d2d1_DCRenderTarget_Release(rt)
+            dcBrush = nil
+            dcRenderTarget = nil
+            return false
+        }
+
+        d2d1_RenderTarget_BeginDraw(rt)
+        draw(rt, brush)
+        let hr = d2d1_RenderTarget_EndDraw(rt)
+        if hr < 0 {
+            releaseBrush(brush)
+            d2d1_DCRenderTarget_Release(rt)
+            dcBrush = nil
+            dcRenderTarget = nil
+            return false
+        }
+
+        BitBlt(targetDC, 0, 0, width, height, activeScratchDC, 0, 0, DWORD(SRCCOPY))
+        return true
+    }
+
+    // MARK: - Bitmaps
+
+    public func createBitmapFromBGRA(
+        _ target: D2DRenderTarget,
+        width: UInt32,
+        height: UInt32,
+        pixels: UnsafePointer<UInt8>,
+        pitch: UInt32
+    ) -> D2DBitmap? {
+        var bmp: D2DBitmap?
+        let hr = d2d1_RenderTarget_CreateBitmapFromBGRA(target, width, height, pixels, pitch, &bmp)
+        return hr >= 0 ? bmp : nil
+    }
+
+    public func drawBitmap(
+        _ target: D2DRenderTarget,
+        bitmap: D2DBitmap,
+        x: Float, y: Float, width: Float, height: Float,
+        opacity: Float = 1.0
+    ) {
+        d2d1_RenderTarget_DrawBitmap(target, bitmap, x, y, width, height, opacity)
+    }
+
+    public func releaseBitmap(_ bitmap: D2DBitmap) {
+        d2d1_Bitmap_Release(bitmap)
     }
 
     // MARK: - Text

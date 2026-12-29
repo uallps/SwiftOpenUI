@@ -1,3 +1,4 @@
+import Foundation
 import SwiftOpenUI
 import WinSDK
 import CWin32
@@ -8,11 +9,13 @@ import CWin32
 public enum Win32DescriptorKind: Equatable {
     case background
     case border
+    case canvas
     case composite
     case divider
     case font
     case spacer
     case text
+    case textField
     case color
     case frame
     case foregroundColor
@@ -27,11 +30,42 @@ public struct Win32TextDescriptor: Equatable {
     public let content: String
 }
 
+public struct Win32TextFieldDescriptor: Equatable {
+    public let title: String
+    public let text: String
+}
+
 public struct Win32ColorDescriptor: Equatable {
     public let red: Double
     public let green: Double
     public let blue: Double
     public let opacity: Double
+}
+
+public struct Win32CanvasDescriptor: Equatable {
+    public let width: Int
+    public let height: Int
+    public let usesLayoutSize: Bool
+}
+
+public final class Win32CanvasPayload {
+    public let width: Int
+    public let height: Int
+    public let usesLayoutSize: Bool
+    public let drawHandler: (DrawingContext, Int, Int) -> Void
+    public let sizedDrawHandler: ((DrawingContext, CGSize) -> Void)?
+
+    public init(width: Int,
+                height: Int,
+                usesLayoutSize: Bool,
+                drawHandler: @escaping (DrawingContext, Int, Int) -> Void,
+                sizedDrawHandler: ((DrawingContext, CGSize) -> Void)?) {
+        self.width = width
+        self.height = height
+        self.usesLayoutSize = usesLayoutSize
+        self.drawHandler = drawHandler
+        self.sizedDrawHandler = sizedDrawHandler
+    }
 }
 
 public struct Win32SliderDescriptor: Equatable {
@@ -108,8 +142,10 @@ public enum Win32DescriptorProps: Equatable {
     case none
     case background(Win32ColorDescriptor)
     case border(Win32BorderDescriptor)
+    case canvas(Win32CanvasDescriptor)
     case font(Win32FontDescriptor)
     case text(Win32TextDescriptor)
+    case textField(Win32TextFieldDescriptor)
     case color(Win32ColorDescriptor)
     case frame(Win32FrameDescriptor)
     case foregroundColor(Win32ColorDescriptor)
@@ -231,6 +267,7 @@ public enum Win32DescriptorUpdateIntent: Equatable {
     case none
     case backgroundColor
     case borderStyle
+    case canvasContent
     case colorFill
     case fontStyle
     case frameLayout
@@ -240,6 +277,7 @@ public enum Win32DescriptorUpdateIntent: Equatable {
     case sliderConfiguration
     case sliderValue
     case textContent
+    case textFieldContent
     case vStackLayout
     case zStackLayout
 }
@@ -414,6 +452,48 @@ public func winCaptureSupportedNativeSlots(from hwndRoot: HWND,
     return winAssignNativeSlots(executorRoot, slotsByIdentity: slotsByIdentity)
 }
 
+private var win32CanvasPayloadCollectorFrames: [[Win32CanvasPayload]] = []
+
+public func win32CollectCanvasPayload(_ payload: Win32CanvasPayload) {
+    guard !win32CanvasPayloadCollectorFrames.isEmpty else { return }
+    win32CanvasPayloadCollectorFrames[win32CanvasPayloadCollectorFrames.count - 1].append(payload)
+}
+
+public func winDescribeCapturingCanvasPayloads(
+    _ body: () -> Win32DescriptorNode
+) -> (descriptor: Win32DescriptorNode, canvasPayloads: [Win32CanvasPayload]) {
+    win32CanvasPayloadCollectorFrames.append([])
+    let descriptor = body()
+    let payloads = win32CanvasPayloadCollectorFrames.removeLast()
+    return (descriptor, payloads)
+}
+
+public func winCanvasPayloadsByIdentity(
+    descriptorRoot: Win32IdentifiedDescriptorNode,
+    payloads: [Win32CanvasPayload]
+) -> [Win32DescriptorIdentity: Win32CanvasPayload] {
+    let identities = winCollectCanvasDescriptorIdentities(from: descriptorRoot)
+    guard identities.count == payloads.count else { return [:] }
+    var result: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]
+    for (identity, payload) in zip(identities, payloads) {
+        result[identity] = payload
+    }
+    return result
+}
+
+private func winCollectCanvasDescriptorIdentities(
+    from node: Win32IdentifiedDescriptorNode
+) -> [Win32DescriptorIdentity] {
+    var result: [Win32DescriptorIdentity] = []
+    if node.descriptor.kind == .canvas {
+        result.append(node.identity)
+    }
+    for child in node.children {
+        result.append(contentsOf: winCollectCanvasDescriptorIdentities(from: child))
+    }
+    return result
+}
+
 public func winCanApplyTextColorHostMutation(plan: Win32DescriptorPlan) -> Bool {
     switch plan.kind {
     case .create, .replace:
@@ -426,11 +506,14 @@ public func winCanApplyTextColorHostMutation(plan: Win32DescriptorPlan) -> Bool 
         }
         return plan.children.allSatisfy(winCanApplyTextColorHostMutation)
     case .update:
-        // Host gate stays narrow: textContent + colorFill only.
+        // Host gate stays narrow: textContent + colorFill + canvasContent only.
         // Other intents (sliderValue, paddingLayout, fontStyle) are recognized
         // by the descriptor layer but NOT eligible for the narrow mutation path
         // until real Win32 mutation hooks exist for them.
-        guard plan.updateIntent == .textContent || plan.updateIntent == .colorFill else {
+        guard plan.updateIntent == .textContent
+                || plan.updateIntent == .textFieldContent
+                || plan.updateIntent == .colorFill
+                || plan.updateIntent == .canvasContent else {
             return false
         }
         return plan.children.allSatisfy(winCanApplyTextColorHostMutation)
@@ -489,7 +572,23 @@ public func winPlanDescriptorTree(old: Win32RetainedDescriptorNode?,
     let childPlans = zip(old.children, new.children).map { oldChild, newChild in
         winPlanDescriptorTree(old: oldChild, new: newChild)
     }
-    let localKind: Win32DescriptorPlanKind = old.descriptor.props == new.descriptor.props ? .reuse : .update
+    let localKind: Win32DescriptorPlanKind
+    if new.descriptor.kind == .canvas {
+        if old.descriptor.props == new.descriptor.props {
+            localKind = .update
+        } else {
+            return Win32DescriptorPlan(
+                identity: new.identity,
+                kind: .replace,
+                updateIntent: .none,
+                oldDescriptor: old.descriptor,
+                newDescriptor: new.descriptor,
+                children: new.children.map { winPlanDescriptorTree(old: nil, new: $0) }
+            )
+        }
+    } else {
+        localKind = old.descriptor.props == new.descriptor.props ? .reuse : .update
+    }
     let updateIntent: Win32DescriptorUpdateIntent =
         localKind == .update ? winUpdateIntent(old: old.descriptor, new: new.descriptor) : .none
 
@@ -587,7 +686,10 @@ public func winApplyHook(action: Win32ExecutorAction) -> Win32HookResult {
 public func winAllSlotsValid(action: Win32ExecutorAction) -> Bool {
     switch action.kind {
     case .update:
-        if action.updateIntent == .textContent || action.updateIntent == .colorFill {
+        if action.updateIntent == .textContent
+            || action.updateIntent == .textFieldContent
+            || action.updateIntent == .colorFill
+            || action.updateIntent == .canvasContent {
             guard let slotID = action.resultingNode.nativeSlotID ?? action.previousNode?.nativeSlotID,
                   let hwnd = HWND(bitPattern: slotID),
                   IsWindow(hwnd) else {
@@ -600,8 +702,15 @@ public func winAllSlotsValid(action: Win32ExecutorAction) -> Bool {
     return action.children.allSatisfy(winAllSlotsValid)
 }
 
-public func winApplyHookMutation(action: Win32ExecutorAction) -> Win32HookResult {
-    winApplyHook(action: action, performMutation: true)
+public func winApplyHookMutation(
+    action: Win32ExecutorAction,
+    canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]
+) -> Win32HookResult {
+    winApplyHook(
+        action: action,
+        performMutation: true,
+        canvasPayloadsByIdentity: canvasPayloadsByIdentity
+    )
 }
 
 public func winHookMutationSucceeded(_ result: Win32HookResult) -> Bool {
@@ -625,46 +734,65 @@ public func winSetTextContent(nativeSlotID: Int, text: String) -> Bool {
     return winSetTextContent(hwnd: hwnd, text: text)
 }
 
+public func winSetTextFieldContent(nativeSlotID: Int, text: String) -> Bool {
+    guard let hwnd = HWND(bitPattern: nativeSlotID) else { return false }
+    return win32UpdateTextFieldContent(hwnd: hwnd, text: text)
+}
+
+public func winSetCanvasContent(nativeSlotID: Int, payload: Win32CanvasPayload) -> Bool {
+    guard let hwnd = HWND(bitPattern: nativeSlotID) else { return false }
+    return win32UpdateCanvasState(
+        hwnd: hwnd,
+        drawHandler: payload.drawHandler,
+        sizedDrawHandler: payload.sizedDrawHandler
+    )
+}
+
 private func winApplyHook(action: Win32ExecutorAction,
-                          performMutation: Bool) -> Win32HookResult {
+                          performMutation: Bool,
+                          canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]) -> Win32HookResult {
     switch action.kind {
     case .create:
-        return winApplyCreateHook(action: action, performMutation: performMutation)
+        return winApplyCreateHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
     case .keep:
-        return winApplyKeepHook(action: action, performMutation: performMutation)
+        return winApplyKeepHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
     case .update:
         switch action.updateIntent {
         case .backgroundColor:
-            return winApplyBackgroundColorHook(action: action, performMutation: performMutation)
+            return winApplyBackgroundColorHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
         case .borderStyle:
-            return winApplyBorderStyleHook(action: action, performMutation: performMutation)
+            return winApplyBorderStyleHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
+        case .canvasContent:
+            return winApplyCanvasContentHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
         case .colorFill:
-            return winApplyColorFillHook(action: action, performMutation: performMutation)
+            return winApplyColorFillHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
         case .frameLayout:
-            return winApplyFrameLayoutHook(action: action, performMutation: performMutation)
+            return winApplyFrameLayoutHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
         case .foregroundColor:
-            return winApplyForegroundColorHook(action: action, performMutation: performMutation)
+            return winApplyForegroundColorHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
         case .hStackLayout:
-            return winApplyHStackLayoutHook(action: action, performMutation: performMutation)
+            return winApplyHStackLayoutHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
         case .paddingLayout:
-            return winApplyPaddingLayoutHook(action: action, performMutation: performMutation)
+            return winApplyPaddingLayoutHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
         case .sliderConfiguration:
-            return winApplySliderConfigurationHook(action: action, performMutation: performMutation)
+            return winApplySliderConfigurationHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
         case .sliderValue:
-            return winApplySliderValueHook(action: action, performMutation: performMutation)
+            return winApplySliderValueHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
         case .textContent:
-            return winApplyTextContentHook(action: action, performMutation: performMutation)
+            return winApplyTextContentHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
+        case .textFieldContent:
+            return winApplyTextFieldContentHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
         case .vStackLayout:
-            return winApplyVStackLayoutHook(action: action, performMutation: performMutation)
+            return winApplyVStackLayoutHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
         case .zStackLayout:
-            return winApplyZStackLayoutHook(action: action, performMutation: performMutation)
+            return winApplyZStackLayoutHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
         case .fontStyle:
-            return winApplyFontStyleHook(action: action, performMutation: performMutation)
+            return winApplyFontStyleHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
         case .none:
-            return winApplyKeepHook(action: action, performMutation: performMutation)
+            return winApplyKeepHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
         }
     case .replace:
-        return winApplyReplaceHook(action: action, performMutation: performMutation)
+        return winApplyReplaceHook(action: action, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
     }
 }
 
@@ -756,8 +884,12 @@ private func winAssignNativeSlots(_ node: Win32RetainedExecutorNode,
 
 private func winHostedNodeKind(for descriptorKind: Win32DescriptorKind) -> Win32HostedNodeKind? {
     switch descriptorKind {
+    case .canvas:
+        return .canvas
     case .text:
         return .text
+    case .textField:
+        return .textField
     case .color:
         return .color
     default:
@@ -767,7 +899,7 @@ private func winHostedNodeKind(for descriptorKind: Win32DescriptorKind) -> Win32
 
 private func winSupportsNativeSlotCapture(_ kind: Win32HostedNodeKind) -> Bool {
     switch kind {
-    case .text, .color:
+    case .canvas, .text, .textField, .color:
         return true
     default:
         return false
@@ -791,6 +923,8 @@ private func winUpdateIntent(old: Win32DescriptorNode,
         return .backgroundColor
     case .border:
         return .borderStyle
+    case .canvas:
+        return .canvasContent
     case .color:
         return .colorFill
     case .frame:
@@ -811,6 +945,8 @@ private func winUpdateIntent(old: Win32DescriptorNode,
             : .sliderConfiguration
     case .text:
         return .textContent
+    case .textField:
+        return .textFieldContent
     case .vStack:
         return .vStackLayout
     case .zStack:
@@ -827,8 +963,11 @@ private func winUpdateIntent(old: Win32DescriptorNode,
 }
 
 private func winApplyCreateHook(action: Win32ExecutorAction,
-                                performMutation: Bool) -> Win32HookResult {
-    let childResults = action.children.map { winApplyHook(action: $0, performMutation: performMutation) }
+                                performMutation: Bool,
+                                canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]) -> Win32HookResult {
+    let childResults = action.children.map {
+        winApplyHook(action: $0, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
+    }
     return Win32HookResult(
         identity: action.identity,
         kind: .created,
@@ -839,8 +978,11 @@ private func winApplyCreateHook(action: Win32ExecutorAction,
 }
 
 private func winApplyKeepHook(action: Win32ExecutorAction,
-                              performMutation: Bool) -> Win32HookResult {
-    let childResults = action.children.map { winApplyHook(action: $0, performMutation: performMutation) }
+                              performMutation: Bool,
+                              canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]) -> Win32HookResult {
+    let childResults = action.children.map {
+        winApplyHook(action: $0, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
+    }
     return Win32HookResult(
         identity: action.identity,
         kind: .noOp,
@@ -852,8 +994,11 @@ private func winApplyKeepHook(action: Win32ExecutorAction,
 }
 
 private func winApplyReplaceHook(action: Win32ExecutorAction,
-                                 performMutation: Bool) -> Win32HookResult {
-    let childResults = action.children.map { winApplyHook(action: $0, performMutation: performMutation) }
+                                 performMutation: Bool,
+                                 canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]) -> Win32HookResult {
+    let childResults = action.children.map {
+        winApplyHook(action: $0, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
+    }
     return Win32HookResult(
         identity: action.identity,
         kind: .replaced,
@@ -864,8 +1009,30 @@ private func winApplyReplaceHook(action: Win32ExecutorAction,
     )
 }
 
+private func winApplyCanvasContentHook(action: Win32ExecutorAction,
+                                       performMutation: Bool,
+                                       canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]) -> Win32HookResult {
+    var mutationSucceeded = true
+    if performMutation {
+        if let payload = canvasPayloadsByIdentity[action.identity],
+           let nativeSlotID = action.resultingNode.nativeSlotID ?? action.previousNode?.nativeSlotID {
+            mutationSucceeded = winSetCanvasContent(nativeSlotID: nativeSlotID, payload: payload)
+        } else {
+            mutationSucceeded = false
+        }
+    }
+    return winUpdatedHookResult(
+        action: action,
+        intent: .canvasContent,
+        performMutation: performMutation,
+        mutationSucceeded: mutationSucceeded,
+        canvasPayloadsByIdentity: canvasPayloadsByIdentity
+    )
+}
+
 private func winApplyTextContentHook(action: Win32ExecutorAction,
-                                     performMutation: Bool) -> Win32HookResult {
+                                     performMutation: Bool,
+                                     canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]) -> Win32HookResult {
     var mutationSucceeded = true
     if performMutation,
        case let .text(textDescriptor) = action.currentDescriptor.props,
@@ -878,12 +1045,34 @@ private func winApplyTextContentHook(action: Win32ExecutorAction,
         action: action,
         intent: .textContent,
         performMutation: performMutation,
-        mutationSucceeded: mutationSucceeded
+        mutationSucceeded: mutationSucceeded,
+        canvasPayloadsByIdentity: canvasPayloadsByIdentity
+    )
+}
+
+private func winApplyTextFieldContentHook(action: Win32ExecutorAction,
+                                          performMutation: Bool,
+                                          canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]) -> Win32HookResult {
+    var mutationSucceeded = true
+    if performMutation,
+       case let .textField(tfDescriptor) = action.currentDescriptor.props,
+       let nativeSlotID = action.resultingNode.nativeSlotID ?? action.previousNode?.nativeSlotID {
+        mutationSucceeded = winSetTextFieldContent(nativeSlotID: nativeSlotID, text: tfDescriptor.text)
+    } else if performMutation {
+        mutationSucceeded = false
+    }
+    return winUpdatedHookResult(
+        action: action,
+        intent: .textFieldContent,
+        performMutation: performMutation,
+        mutationSucceeded: mutationSucceeded,
+        canvasPayloadsByIdentity: canvasPayloadsByIdentity
     )
 }
 
 private func winApplyColorFillHook(action: Win32ExecutorAction,
-                                   performMutation: Bool) -> Win32HookResult {
+                                   performMutation: Bool,
+                                   canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]) -> Win32HookResult {
     var mutationSucceeded = true
     if performMutation,
        case let .color(colorDescriptor) = action.currentDescriptor.props,
@@ -896,70 +1085,85 @@ private func winApplyColorFillHook(action: Win32ExecutorAction,
         action: action,
         intent: .colorFill,
         performMutation: performMutation,
-        mutationSucceeded: mutationSucceeded
+        mutationSucceeded: mutationSucceeded,
+        canvasPayloadsByIdentity: canvasPayloadsByIdentity
     )
 }
 
 private func winApplySliderValueHook(action: Win32ExecutorAction,
-                                     performMutation: Bool) -> Win32HookResult {
-    winUpdatedHookResult(action: action, intent: .sliderValue, performMutation: performMutation)
+                                     performMutation: Bool,
+                                     canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]) -> Win32HookResult {
+    winUpdatedHookResult(action: action, intent: .sliderValue, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
 }
 
 private func winApplySliderConfigurationHook(action: Win32ExecutorAction,
-                                             performMutation: Bool) -> Win32HookResult {
-    winUpdatedHookResult(action: action, intent: .sliderConfiguration, performMutation: performMutation)
+                                             performMutation: Bool,
+                                             canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]) -> Win32HookResult {
+    winUpdatedHookResult(action: action, intent: .sliderConfiguration, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
 }
 
 private func winApplyFrameLayoutHook(action: Win32ExecutorAction,
-                                     performMutation: Bool) -> Win32HookResult {
-    winUpdatedHookResult(action: action, intent: .frameLayout, performMutation: performMutation)
+                                     performMutation: Bool,
+                                     canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]) -> Win32HookResult {
+    winUpdatedHookResult(action: action, intent: .frameLayout, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
 }
 
 private func winApplyHStackLayoutHook(action: Win32ExecutorAction,
-                                      performMutation: Bool) -> Win32HookResult {
-    winUpdatedHookResult(action: action, intent: .hStackLayout, performMutation: performMutation)
+                                      performMutation: Bool,
+                                      canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]) -> Win32HookResult {
+    winUpdatedHookResult(action: action, intent: .hStackLayout, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
 }
 
 private func winApplyVStackLayoutHook(action: Win32ExecutorAction,
-                                      performMutation: Bool) -> Win32HookResult {
-    winUpdatedHookResult(action: action, intent: .vStackLayout, performMutation: performMutation)
+                                      performMutation: Bool,
+                                      canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]) -> Win32HookResult {
+    winUpdatedHookResult(action: action, intent: .vStackLayout, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
 }
 
 private func winApplyZStackLayoutHook(action: Win32ExecutorAction,
-                                      performMutation: Bool) -> Win32HookResult {
-    winUpdatedHookResult(action: action, intent: .zStackLayout, performMutation: performMutation)
+                                      performMutation: Bool,
+                                      canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]) -> Win32HookResult {
+    winUpdatedHookResult(action: action, intent: .zStackLayout, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
 }
 
 private func winApplyPaddingLayoutHook(action: Win32ExecutorAction,
-                                       performMutation: Bool) -> Win32HookResult {
-    winUpdatedHookResult(action: action, intent: .paddingLayout, performMutation: performMutation)
+                                       performMutation: Bool,
+                                       canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]) -> Win32HookResult {
+    winUpdatedHookResult(action: action, intent: .paddingLayout, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
 }
 
 private func winApplyFontStyleHook(action: Win32ExecutorAction,
-                                    performMutation: Bool) -> Win32HookResult {
-    winUpdatedHookResult(action: action, intent: .fontStyle, performMutation: performMutation)
+                                    performMutation: Bool,
+                                    canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]) -> Win32HookResult {
+    winUpdatedHookResult(action: action, intent: .fontStyle, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
 }
 
 private func winApplyBackgroundColorHook(action: Win32ExecutorAction,
-                                         performMutation: Bool) -> Win32HookResult {
-    winUpdatedHookResult(action: action, intent: .backgroundColor, performMutation: performMutation)
+                                         performMutation: Bool,
+                                         canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]) -> Win32HookResult {
+    winUpdatedHookResult(action: action, intent: .backgroundColor, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
 }
 
 private func winApplyForegroundColorHook(action: Win32ExecutorAction,
-                                         performMutation: Bool) -> Win32HookResult {
-    winUpdatedHookResult(action: action, intent: .foregroundColor, performMutation: performMutation)
+                                         performMutation: Bool,
+                                         canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]) -> Win32HookResult {
+    winUpdatedHookResult(action: action, intent: .foregroundColor, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
 }
 
 private func winApplyBorderStyleHook(action: Win32ExecutorAction,
-                                     performMutation: Bool) -> Win32HookResult {
-    winUpdatedHookResult(action: action, intent: .borderStyle, performMutation: performMutation)
+                                     performMutation: Bool,
+                                     canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]) -> Win32HookResult {
+    winUpdatedHookResult(action: action, intent: .borderStyle, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
 }
 
 private func winUpdatedHookResult(action: Win32ExecutorAction,
                                   intent: Win32DescriptorUpdateIntent,
                                   performMutation: Bool,
-                                  mutationSucceeded: Bool = true) -> Win32HookResult {
-    let childResults = action.children.map { winApplyHook(action: $0, performMutation: performMutation) }
+                                  mutationSucceeded: Bool = true,
+                                  canvasPayloadsByIdentity: [Win32DescriptorIdentity: Win32CanvasPayload] = [:]) -> Win32HookResult {
+    let childResults = action.children.map {
+        winApplyHook(action: $0, performMutation: performMutation, canvasPayloadsByIdentity: canvasPayloadsByIdentity)
+    }
     return Win32HookResult(
         identity: action.identity,
         kind: .updated,

@@ -7,6 +7,7 @@ import CWin32
 public enum Win32HostedNodeKind: String {
     case background
     case border
+    case canvas
     case color
     case frame
     case foregroundColor
@@ -15,6 +16,7 @@ public enum Win32HostedNodeKind: String {
     case padding
     case slider
     case text
+    case textField
     case unknown
     case vStack
     case zStack
@@ -42,6 +44,7 @@ private func hostedNodeKindCode(_ kind: Win32HostedNodeKind) -> Int {
     switch kind {
     case .background: return 1
     case .border: return 13
+    case .canvas: return 14
     case .color: return 2
     case .frame: return 3
     case .foregroundColor: return 4
@@ -50,6 +53,7 @@ private func hostedNodeKindCode(_ kind: Win32HostedNodeKind) -> Int {
     case .padding: return 7
     case .slider: return 8
     case .text: return 9
+    case .textField: return 15
     case .unknown: return 10
     case .vStack: return 11
     case .zStack: return 12
@@ -61,6 +65,7 @@ private func hostedNodeKind(from code: Int) -> Win32HostedNodeKind {
     case 1: return .background
     case 2: return .color
     case 13: return .border
+    case 14: return .canvas
     case 3: return .frame
     case 4: return .foregroundColor
     case 5: return .hostContainer
@@ -68,6 +73,7 @@ private func hostedNodeKind(from code: Int) -> Win32HostedNodeKind {
     case 7: return .padding
     case 8: return .slider
     case 9: return .text
+    case 15: return .textField
     case 11: return .vStack
     case 12: return .zStack
     default: return .unknown

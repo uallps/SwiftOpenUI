@@ -413,6 +413,49 @@ func performZStackLayout(container: HWND, info: ZStackLayoutInfo) {
 
         SetWindowPos(child, nil, x, y, childW, childH, UINT(SWP_NOZORDER))
     }
+
+    applyZStackOrder(info.children)
+}
+
+/// Recursively ensures `hwnd` and its child controls carry `WS_CLIPSIBLINGS`
+/// so nested GDI/D2D descendants inside a lower ZStack sibling do not paint
+/// over higher ZStack siblings.
+func applyClipSiblingsRecursively(to hwnd: HWND) {
+    let clipBit = LONG_PTR(WS_CLIPSIBLINGS)
+    let style = win32_GetWindowLongPtrW(hwnd, GWL_STYLE)
+    if (style & clipBit) == 0 {
+        win32_SetWindowLongPtrW(hwnd, GWL_STYLE, style | clipBit)
+        SetWindowPos(
+            hwnd, nil, 0, 0, 0, 0,
+            UINT(SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+        )
+    }
+    var child = GetWindow(hwnd, UINT(GW_CHILD))
+    while let c = child {
+        applyClipSiblingsRecursively(to: c)
+        child = GetWindow(c, UINT(GW_HWNDNEXT))
+    }
+}
+
+/// Ensures ZStack/Overlay children clip siblings cleanly and follow SwiftUI
+/// front-to-back Z-order (`children.last` topmost, `children.first` backmost).
+/// Win32's `CreateWindowExW` appends new `WS_CHILD` windows to the bottom of
+/// the sibling Z-order, which is the opposite of SwiftUI's declaration order.
+func applyZStackOrder(_ children: [HWND]) {
+    guard !children.isEmpty else { return }
+    for child in children {
+        applyClipSiblingsRecursively(to: child)
+    }
+    var insertAfter: HWND? = nil // HWND_TOP
+    for child in children.reversed() {
+        SetWindowPos(
+            child,
+            insertAfter,
+            0, 0, 0, 0,
+            UINT(SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        )
+        insertAfter = child
+    }
 }
 
 // MARK: - Spacer detection
@@ -585,20 +628,72 @@ func shouldExpandHeight(_ hwnd: HWND) -> Bool {
     GetPropW(hwnd, expandHeightPropName) != nil
 }
 
+/// Compute and apply expand flags for a VStack/HStack/Group container.
+/// Clears stale flags first so dynamic child rebuilds never leak old flags.
+func applyStackExpandFlags(container: HWND, info: StackLayoutInfo) {
+    clearExpandFlags(container)
+    switch info.direction {
+    case .vertical:
+        if !info.flexibleIndices.isEmpty || info.children.contains(where: { shouldExpandHeight($0) }) {
+            markExpandHeight(container)
+        }
+        if info.children.contains(where: { shouldExpandWidth($0) }) {
+            markExpandWidth(container)
+        }
+    case .horizontal:
+        if !info.flexibleIndices.isEmpty || info.children.contains(where: { shouldExpandWidth($0) }) {
+            markExpandWidth(container)
+        }
+        // A fixed-width vertical strip (vertical Divider or book gutter
+        // `.frame(width: 10).frame(maxHeight: .infinity)`) should stretch to
+        // match its siblings' height inside the HStack without inflating the
+        // HStack itself to fill an enclosing ZStack/window. Propagate
+        // expandHeight upward only if an expanding child also expands
+        // horizontally (a full pane) OR if no fixed-height non-spacer sibling
+        // anchors the HStack's height.
+        let hasFixedHeightAnchor = info.children.enumerated().contains { idx, child in
+            !info.flexibleIndices.contains(idx)
+                && !shouldExpandHeight(child)
+                && info.naturalSizes[idx].height > 0
+        }
+        let propagatesHeight = info.children.contains { child in
+            guard shouldExpandHeight(child) else { return false }
+            return shouldExpandWidth(child) || !hasFixedHeightAnchor
+        }
+        if propagatesHeight {
+            markExpandHeight(container)
+        }
+    }
+}
+
 /// Erase a wrapper/container HWND using the brush provided by its parent
 /// chain, falling back to the system window brush when no custom background
-/// is active. This keeps stretched layout wrappers visually transparent.
+/// is active. Walks past hollow brushes (`BS_NULL`, e.g. from a `ZStack`) so
+/// `FillRect` never becomes a no-op that leaves stale pixels from closed popups.
 func eraseWithInheritedBackground(hwnd: HWND, wParam: WPARAM) -> LRESULT {
     let hdc = HDC(bitPattern: Int(bitPattern: UInt(wParam)))
     var rect = RECT()
     GetClientRect(hwnd, &rect)
 
-    if let parent = GetParent(hwnd) {
+    if let hdc, !win32IsCompositingZStackBackdrop,
+       let below = findUnderlyingZStackSibling(for: hwnd, stopAtOpaqueBackground: true) {
+        SetPropW(hwnd, backdropConsumerPropName, HANDLE(bitPattern: 1))
+        win32CompositeUnderlyingZStack(hwnd: hwnd, hdc: hdc, below: below)
+        return 1
+    }
+
+    var current = GetParent(hwnd)
+    while let parent = current {
         let brushResult = SendMessageW(parent, UINT(WM_CTLCOLORSTATIC), wParam, LPARAM(Int(bitPattern: hwnd)))
-        if let brush = HBRUSH(bitPattern: Int(brushResult)) {
-            FillRect(hdc, &rect, brush)
-            return 1
+        if brushResult != 0, let brush = HBRUSH(bitPattern: Int(brushResult)) {
+            var logBrush = LOGBRUSH()
+            GetObjectW(brush, Int32(MemoryLayout<LOGBRUSH>.size), &logBrush)
+            if logBrush.lbStyle != UINT(BS_NULL) {
+                FillRect(hdc, &rect, brush)
+                return 1
+            }
         }
+        current = GetParent(parent)
     }
 
     FillRect(hdc, &rect, GetSysColorBrush(COLOR_WINDOW))
@@ -680,7 +775,7 @@ func registerStackClassIfNeeded(hInstance: HINSTANCE) {
     wc.lpfnWndProc = DefWindowProcW
     wc.hInstance = hInstance
     wc.hCursor = LoadCursorW(nil, win32_IDC_ARROW())
-    wc.hbrBackground = GetSysColorBrush(COLOR_WINDOW)
+    wc.hbrBackground = nil
     wc.lpszClassName = stackContainerClassName
 
     RegisterClassExW(&wc)
@@ -741,12 +836,7 @@ let stackLayoutProc: SUBCLASSPROC = { (hwnd, uMsg, wParam, lParam, uIdSubclass, 
             if let child = HWND(bitPattern: Int(lParam)) {
                 info.refreshNaturalSize(for: child)
             }
-            if info.children.contains(where: { shouldExpandHeight($0) }) {
-                markExpandHeight(hwnd!)
-            }
-            if info.children.contains(where: { shouldExpandWidth($0) }) {
-                markExpandWidth(hwnd!)
-            }
+            applyStackExpandFlags(container: hwnd!, info: info)
             let natural = computeNaturalSize(info: info)
             var cur = RECT()
             GetWindowRect(hwnd!, &cur)

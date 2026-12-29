@@ -83,9 +83,14 @@ private final class MainWindowState {
     }
 }
 
-private func adjustedWindowSize(clientWidth: Int32, clientHeight: Int32, style: DWORD) -> (Int32, Int32) {
+private func adjustedWindowSize(
+    clientWidth: Int32,
+    clientHeight: Int32,
+    style: DWORD,
+    exStyle: DWORD = 0
+) -> (Int32, Int32) {
     var rect = RECT(left: 0, top: 0, right: LONG(clientWidth), bottom: LONG(clientHeight))
-    AdjustWindowRectEx(&rect, style, false, 0)
+    AdjustWindowRectEx(&rect, style, false, exStyle)
     return (rect.right - rect.left, rect.bottom - rect.top)
 }
 
@@ -111,7 +116,7 @@ extension WindowGroup: Win32WindowRenderable {
             RegisterClassExW(&wc)
         }
 
-        var style = DWORD(WS_OVERLAPPEDWINDOW)
+        var style = DWORD(WS_OVERLAPPEDWINDOW) | DWORD(WS_CLIPCHILDREN)
         switch windowResizeBehavior ?? .automatic {
         case .automatic:
             if case .contentFixed = windowSizing {
@@ -142,7 +147,7 @@ extension WindowGroup: Win32WindowRenderable {
         let hwnd = titleWide.withUnsafeBufferPointer { titlePtr in
             className.withUnsafeBufferPointer { classPtr in
                 CreateWindowExW(
-                    0,
+                    DWORD(WS_EX_COMPOSITED),
                     classPtr.baseAddress!,
                     titlePtr.baseAddress!,
                     style,
@@ -806,7 +811,7 @@ public struct Win32Backend: RenderBackend {
                 // Intercept keyboard shortcuts at the message pump level
                 // so they fire regardless of which control has focus.
                 if msg.message == UINT(WM_KEYDOWN) || msg.message == UINT(WM_SYSKEYDOWN) {
-                    if win32DispatchKeyboardShortcut(wParam: msg.wParam, hwnd: msg.hwnd!) {
+                    if let msgHwnd = msg.hwnd, win32DispatchKeyboardShortcut(wParam: msg.wParam, hwnd: msgHwnd) {
                         continue // swallow the message
                     }
                 }
@@ -851,22 +856,12 @@ internal func win32PumpFoundationRunLoopOnce(maxIterations: Int = 8) {
             break
         }
     }
-    _ = RunLoop.main.run(mode: .common, before: Date())
 }
 
 /// Compute how long the hybrid Win32 message loop should sleep (in ms) before the next
 /// Foundation timer is due, clamped to [0, maxWaitMs].
 internal func win32ComputeRunLoopWaitMs(maxWaitMs: DWORD = 16) -> DWORD {
-    let defaultDate = RunLoop.main.limitDate(forMode: .default)
-    let commonDate = RunLoop.main.limitDate(forMode: .common)
-    let earliest: Date?
-    switch (defaultDate, commonDate) {
-    case let (d?, c?): earliest = min(d, c)
-    case let (d?, nil): earliest = d
-    case let (nil, c?): earliest = c
-    case (nil, nil): earliest = nil
-    }
-    guard let nextDate = earliest else { return maxWaitMs }
+    guard let nextDate = RunLoop.main.limitDate(forMode: .default) else { return maxWaitMs }
     let intervalMs = nextDate.timeIntervalSinceNow * 1000.0
     if intervalMs <= 0 {
         return 0
@@ -916,17 +911,18 @@ extension Window: Win32WindowRenderable {
             RegisterClassExW(&wc)
         }
 
-        let style = DWORD(WS_OVERLAPPEDWINDOW)
+        let style = DWORD(WS_OVERLAPPEDWINDOW) | DWORD(WS_CLIPCHILDREN)
+        let exStyle = DWORD(WS_EX_COMPOSITED)
         let clientW = pxForNewWindow(defaultWindowWidth ?? 400)
         let clientH = pxForNewWindow(defaultWindowHeight ?? 300)
         let windowSize = adjustedWindowSize(
-            clientWidth: clientW, clientHeight: clientH, style: style)
+            clientWidth: clientW, clientHeight: clientH, style: style, exStyle: exStyle)
 
         let titleWide: [WCHAR] = Array(title.utf16) + [0]
         let hwnd = titleWide.withUnsafeBufferPointer { titlePtr in
             classNameWide.withUnsafeBufferPointer { classPtr in
                 CreateWindowExW(
-                    0,
+                    exStyle,
                     classPtr.baseAddress!,
                     titlePtr.baseAddress!,
                     style,
